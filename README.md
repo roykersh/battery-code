@@ -1,8 +1,9 @@
 # <img src="assets/icon.png" alt="" width="40" align="absmiddle"> Battery Code
 
-A small tab under the laptop camera, at the top centre of the screen. It is there **only while a battery device or an
-external USB drive is connected**. Hover it and it slides open into an info bar showing up to 4 connections. Move the mouse
-away and it closes.
+A small tab under the laptop camera, at the top centre of the screen. It is always there (except during fullscreen apps).
+Hover it and it slides open into an info bar: up to 4 connected battery devices and USB drives, then a row of controls:
+**Keep awake**, your **Claude accounts** with their usage, and **Taildrop** buttons for sending files. Move the mouse away and
+it closes.
 
 ![The tab under the camera opens on hover into an info bar: batteries in green, amber and red with a charging bolt, then USB drives with free space in blue, amber and red, then both together](assets/showcase.gif)
 
@@ -32,9 +33,56 @@ To build it yourself instead: `tools\build.cmd` (writes `bin\batteryfloat.exe`).
 - **The closed tab** shows one short bar: the lowest battery, or the fullest drive when only drives are connected.
 - **Up to 4 slots:** batteries come first, with room kept for up to 2 drives.
 
+## Keep awake (lid closed keeps running)
+- Click **Keep awake** in the open bar (or right-click > Keep awake). The laptop then keeps running with the lid closed.
+- **ON:**
+  - It reads the current lid-close action for plugged in and battery (`powercfg /qh SCHEME_CURRENT SUB_BUTTONS LIDACTION`;
+    the setting is hidden, so `/query` does not show it).
+  - It saves both values to `settings.ini` with `restore_pending=1`.
+  - It sets both to *Do nothing* and asks Windows to keep the system running (`SetThreadExecutionState`).
+  - No admin rights are needed.
+- **While ON:** a red glow surrounds the tab and the bar, and the hint line says
+  "Stays on with the lid closed. Lower the brightness."
+- **OFF:** puts the saved values back on the power plan they came from. Exit does the same.
+- **It never survives a restart.** If the app crashed while it was ON, the next start sees `restore_pending=1` and restores.
+
+## Drop to send (Taildrop)
+- **Drop files** on the tab or the bar and they land on a shelf (icon or thumbnail, name, status, x to remove). The shelf is
+  kept in `settings.ini`, so it survives a restart. Right-click > **Clear the shelf** empties it.
+- **Buttons:** one per Tailscale device you can send to, from `tailscale file cp --targets`.
+  - The OS column of `tailscale status` names each one **PC** or **Phone**.
+  - Offline devices are greyed. The list refreshes when the bar opens.
+- **Click a device** to send every file on the shelf (`tailscale file cp "<file>" <device>:`, run hidden). Each file shows
+  *queued*, *sending*, *sent to PC* or *failed*; hover a file to see the error. Folders can't be sent (zip them first).
+
+## Claude accounts (terminal `claude` and headless jobs)
+- **One ring per saved account:** the outer ring is the 5-hour limit, the inner ring is the 7-day limit. Each shows the
+  percent used and the time until it resets. The live account has a dot.
+  - Usage comes from `GET https://api.anthropic.com/api/oauth/usage` every 5 min.
+- **Saving accounts.** The terminal login lives in `~/.claude/.credentials.json` (`claudeAiOauth`) and `~/.claude.json`
+  (`oauthAccount`). Battery Code saves each login it sees as a slot, encrypted for your Windows user (DPAPI) under
+  `%LOCALAPPDATA%\BatteryFloat\accounts`.
+  - It saves on start, every 5 min, whenever Claude Code rewrites those files, or on right-click > Claude accounts >
+    **Save current Claude login as a slot**.
+  - To add an account, run `claude /login` in a terminal with it, then let it be saved.
+- **Switching.** Click an account's ring (or right-click > Claude accounts > Switch to ...).
+  1. It first copies the live login back into its own slot (refresh tokens rotate).
+  2. Then it writes the target into the two files. Only `claudeAiOauth` and `oauthAccount` change; every other byte, including
+     `mcpOAuth`, stays as it was. A `.bak` of each file is made before the first switch of each run.
+  - New sessions use the new account. Sessions already running keep theirs for now.
+- **Auto-switch:** when the live account reaches 95% of its 5-hour or 7-day limit, it switches to the next account in
+  order that is under 95% and briefly opens the bar with a notice ("Switched Claude to Business: Max at 96%").
+  - The order is `account_order` in `settings.ini` (default `Max,Business,Ultra`, matched against each account's plan name;
+    team and enterprise orgs are named Business).
+- **Expired logins.** An account that is not live refreshes its own token with Claude Code's own refresh call. If that
+  refresh is refused, the account shows *sign in again*. The live login is never refreshed by Battery Code: Claude Code does that.
+- The Claude desktop app has its own sign-in and is not affected.
+
 ## Behaviour
-- The tab opens once the pointer has stayed on it for 120 ms. It does not open while a mouse button is held, so window
-  drags and Snap Layouts don't trigger it.
+- The tab opens once the pointer has stayed on it for 120 ms.
+  - A window being moved or resized (title-bar drag, Snap Layouts) never opens it. It is detected with `GetGUIThreadInfo` /
+    `GUI_INMOVESIZE` on the foreground thread.
+  - A file drag does open it: the tab then stops being click-through, so the drop lands on the bar.
 - Clicks pass through the closed tab.
 - It closes 180 ms after the pointer leaves the bar.
 - It hides while a fullscreen app or presentation runs.
@@ -89,16 +137,27 @@ HaloBattery (github.com/HeyOkay/HaloBattery) for those. Thunderbolt/NVMe externa
   the items shown. Right-click > **Diagnostics** rewrites it and opens it in Notepad. Use it when the bar looks wrong;
   `--dump` starts a separate listener, so it cannot see the running app's state.
 - `batteryfloat.exe --pinned`: stays open, for screenshots.
+- `batteryfloat.exe --check-login <file>`: a read-only check that the account switch can rewrite the two Claude login files
+  without changing anything else, and which login is live. It never prints a token.
 - To rebuild the GIF: `batteryfloat.exe --demo <dir>`, then `py -3.13 tools\make_gif.py <dir>`. The result goes to `assets\showcase.gif`.
 
 ## What it touches
 - **Registry**: `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BatteryFloat` (start with Windows). Untick the menu option to
   remove it.
-- **Files**: `%LOCALAPPDATA%\BatteryFloat\settings.ini` and `live-status.txt`, plus the report or frames you ask for with
-  `--dump` / `--demo`.
+- **Files**:
+  - `%LOCALAPPDATA%\BatteryFloat\settings.ini` and `live-status.txt`, plus the report or frames you ask for with
+    `--dump` / `--demo`.
+  - `%LOCALAPPDATA%\BatteryFloat\accounts\*.bin`: the saved Claude logins, DPAPI-encrypted for your Windows user.
+- **Claude login files** (only when you switch accounts): `~/.claude/.credentials.json` (the `claudeAiOauth` key only) and
+  `~/.claude.json` (the `oauthAccount` key only), with a `.bak` of each next to them.
+- **Power settings**: the lid-close action (`SUB_BUTTONS LIDACTION`, AC and DC) of your power plan, only while Keep awake is
+  on. The saved values are put back when it goes off, on Exit, or on the next start.
 - **Bluetooth and drives**: read only. It listens to BLE adverts and reads battery and free-space values, and never pairs,
   connects or writes anything.
-- **Network**: none.
+- **Network**:
+  - **Tailscale:** the local `tailscale.exe` lists your devices and sends the files you drop.
+  - **api.anthropic.com:** `/api/oauth/usage`, every 5 min per saved account.
+  - **platform.claude.com:** `/v1/oauth/token`, only to refresh an expired login of an account that is not live.
 
 ## License
 

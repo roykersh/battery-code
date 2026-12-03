@@ -7,5 +7,5 @@ if not exist "%~dp0..\bin" mkdir "%~dp0..\bin"
 "%NET%\csc.exe" /nologo /target:winexe /platform:x64 /optimize+ /out:"%~dp0..\bin\batteryfloat.exe" ^
   /r:"%WM%\Windows.Devices.winmd" /r:"%WM%\Windows.Foundation.winmd" /r:"%WM%\Windows.Storage.winmd" ^
   /r:"%NET%\System.Runtime.dll" /r:"%NET%\System.Runtime.WindowsRuntime.dll" /r:"%NET%\System.Runtime.InteropServices.WindowsRuntime.dll" ^
-  /r:System.Windows.Forms.dll /r:System.Drawing.dll ^
+  /r:System.Windows.Forms.dll /r:System.Drawing.dll /r:System.Security.dll /r:System.Web.Extensions.dll ^
   "%~dp0batteryfloat.cs"
