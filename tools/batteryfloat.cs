@@ -122,6 +122,7 @@ namespace BatteryFloat
         [DllImport("user32.dll")] public static extern int SetWindowLongW(IntPtr h, int index, int value);
         [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint thread, ref GUITHREADINFO info);
         [DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);
+        [DllImport("user32.dll")] public static extern bool RegisterHotKey(IntPtr h, int id, uint mods, uint vk);
     }
 
     // ---------------------------------------------------------------- device tree (CfgMgr32)
@@ -1225,7 +1226,7 @@ namespace BatteryFloat
     class LiveLogin
     {
         public string CredText, ConfText, Cred, Account, Acct, Org;
-        public bool CredBom, ConfBom, Consistent;
+        public bool CredBom, ConfBom, Consistent, CredNamed;
     }
 
     static class Accounts
@@ -1241,10 +1242,22 @@ namespace BatteryFloat
         public static string LiveAcct, LiveOrg, LastError = "", Order = "Max,Business,Ultra";
         static bool loaded, backedUp;
 
-        static string Home { get { return Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); } }
+        static string homeOverride, dirOverride;   // --test-guard only
+        static string Home { get { return homeOverride ?? Environment.GetFolderPath(Environment.SpecialFolder.UserProfile); } }
         public static string CredPath { get { return Path.Combine(Home, ".claude", ".credentials.json"); } }
         public static string ConfPath { get { return Path.Combine(Home, ".claude.json"); } }
-        static string Dir { get { return Path.Combine(Settings.Dir, "accounts"); } }
+        static string Dir { get { return dirOverride ?? Path.Combine(Settings.Dir, "accounts"); } }
+
+        public static void UseTestFolder(string tmp)
+        {
+            lock (Lock)
+            {
+                homeOverride = tmp; dirOverride = Path.Combine(tmp, "slots");
+                All = new List<Slot>(); loaded = false; backedUp = false; LiveAcct = LiveOrg = null;
+            }
+        }
+
+        public static void StopGuard() { Interlocked.Increment(ref guardGen); }
 
         public static bool IsLive(Slot s) { return s != null && LiveAcct != null && s.Same(LiveAcct, LiveOrg); }
 
@@ -1274,6 +1287,7 @@ namespace BatteryFloat
             File.WriteAllBytes(tmp, b);
             try { File.Replace(tmp, path, null, true); }
             catch { File.Copy(tmp, path, true); try { File.Delete(tmp); } catch { } }
+            try { File.SetLastWriteTimeUtc(path, DateTime.UtcNow); } catch { }   // running sessions re-read on an mtime change
         }
 
         public static LiveLogin ReadLive()
@@ -1290,6 +1304,7 @@ namespace BatteryFloat
                 var a = Json.Parse(l.Account);
                 string ca = Json.Str(c, "accountUuid"), co = Json.Str(c, "organizationUuid");
                 string aa = Json.Str(a, "accountUuid"), ao = Json.Str(a, "organizationUuid");
+                l.CredNamed = ca != null && co != null;   // the token object names its own account
                 l.Acct = ca ?? aa;
                 l.Org = co ?? ao;
                 // mid-login the two files can disagree for a moment: only capture when they match
@@ -1325,8 +1340,27 @@ namespace BatteryFloat
                     catch (Exception ex) { LastError = "slot " + Path.GetFileName(f) + ": " + ex.GetType().Name; }
                 }
                 Sort();
+                SeedFromCache();
             }
             catch { }
+        }
+
+        static void SeedFromCache()
+        {
+            if (homeOverride != null || !File.Exists(CachePath)) return;
+            foreach (string line in File.ReadAllLines(CachePath))
+            {
+                string[] p = line.Split('\t');
+                if (p.Length < 11 || p[8].Length > 0 || p[10].Length == 0) continue;
+                Slot s = All.FirstOrDefault(x => x.Label == p[0] && x.Email == p[1]);
+                if (s == null) continue;
+                double d; DateTime t;
+                if (double.TryParse(p[4], NumberStyles.Float, CultureInfo.InvariantCulture, out d)) s.U5 = d;
+                if (double.TryParse(p[5], NumberStyles.Float, CultureInfo.InvariantCulture, out d)) s.U7 = d;
+                if (DateTime.TryParse(p[6], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out t)) s.R5 = t.ToLocalTime();
+                if (DateTime.TryParse(p[7], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out t)) s.R7 = t.ToLocalTime();
+                if (DateTime.TryParse(p[10], CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out t)) s.UsageAt = t.ToLocalTime();
+            }
         }
 
         static void SaveSlot(Slot s)
@@ -1373,20 +1407,26 @@ namespace BatteryFloat
 
         static string Short(string id) { id = id ?? "x"; id = Regex.Replace(id, "[^0-9A-Za-z]", ""); return id.Length > 8 ? id.Substring(0, 8) : id; }
 
-        // copies the live login into its slot (new slot when no slot has this account + org). Caller holds Lock.
+        // copies the live login into its slot (a new slot when no slot has this account + org). Caller holds Lock.
+        // The token object is saved whenever the token file names its own account, even while ~/.claude.json is being
+        // rewritten by a running session; the account object only when both files agree.
         static bool Capture(LiveLogin l)
         {
-            if (l == null || !l.Consistent) return false;
+            if (l == null || l.Cred == null || l.Acct == null || l.Org == null) return false;
+            if (!l.CredNamed && !l.Consistent) return false;
             Slot s = All.FirstOrDefault(x => x.Same(l.Acct, l.Org));
             bool created = s == null;
             if (created)
             {
+                if (!l.Consistent) return false;
                 s = new Slot();
                 s.Acct = l.Acct; s.Org = l.Org;
                 s.File = Path.Combine(Dir, Short(l.Acct) + "_" + Short(l.Org) + ".bin");
             }
-            if (!created && s.Cred == l.Cred && s.Account == l.Account) return false;
-            s.Cred = l.Cred; s.Account = l.Account;
+            bool changed = created;
+            if (s.Cred != l.Cred) { s.Cred = l.Cred; changed = true; }
+            if (l.Consistent && s.Account != l.Account) { s.Account = l.Account; changed = true; }
+            if (!changed) return false;
             Describe(s);
             SaveSlot(s);
             if (created) { All.Add(s); Sort(); }
@@ -1401,7 +1441,7 @@ namespace BatteryFloat
             {
                 EnsureLoaded();
                 LiveLogin l = ReadLive();
-                if (l == null) { LiveAcct = LiveOrg = null; return null; }
+                if (l == null) return null;
                 LiveAcct = l.Acct; LiveOrg = l.Org;
                 try { created = Capture(l); } catch (Exception ex) { LastError = "save slot: " + ex.GetType().Name; }
                 return l;
@@ -1417,41 +1457,172 @@ namespace BatteryFloat
             }
         }
 
-        // ---- switching
-
-        public static bool Switch(Slot target, out string msg)
+        // "next" (after the live one, in order), a label ("Max", "business"), a label prefix or part of the e-mail
+        public static Slot Find(string name)
         {
             lock (Lock)
             {
-                bool created;
-                LiveLogin l = Sync(out created);   // the outgoing login goes back into its slot first
-                if (l == null) { msg = "could not read the Claude login files"; return false; }
-                if (target.Same(l.Acct, l.Org)) { msg = "already on " + target.Label; return true; }
-                if (target.Cred == null || target.Account == null) { msg = "that slot is incomplete"; return false; }
-                if (!l.Consistent) { msg = "the login files are mid-update, try again"; return false; }
-                try
+                EnsureLoaded();
+                if (All.Count == 0 || string.IsNullOrEmpty(name)) return null;
+                if (name.Equals("next", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (!backedUp)
-                    {
-                        File.Copy(CredPath, CredPath + ".bak", true);
-                        File.Copy(ConfPath, ConfPath + ".bak", true);
-                        backedUp = true;
-                    }
-                    string cred = Json.Set(l.CredText, "claudeAiOauth", target.Cred);
-                    bool cbom;
-                    string conf = ReadText(ConfPath, out cbom);   // re-read: Claude Code rewrites it often
-                    string conf2 = Json.Set(conf, "oauthAccount", target.Account);
-                    if (cred == null || conf2 == null) { msg = "could not find the login keys"; return false; }
-                    WriteText(CredPath, cred, l.CredBom);
-                    WriteText(ConfPath, conf2, cbom);
+                    if (All.Count < 2) return null;
+                    int li = All.FindIndex(x => IsLive(x));
+                    return All[(li + 1) % All.Count];
                 }
-                catch (Exception ex) { msg = "write failed: " + ex.GetType().Name; return false; }
-                LiveLogin after = ReadLive();
-                if (after == null || !target.Same(after.Acct, after.Org)) { msg = "the switch did not stick"; return false; }
-                LiveAcct = after.Acct; LiveOrg = after.Org;
-                msg = null;
-                return true;
+                return All.FirstOrDefault(x => string.Equals(x.Label, name, StringComparison.OrdinalIgnoreCase))
+                    ?? All.FirstOrDefault(x => x.Label != null && x.Label.StartsWith(name, StringComparison.OrdinalIgnoreCase))
+                    ?? All.FirstOrDefault(x => x.Email != null && x.Email.IndexOf(name, StringComparison.OrdinalIgnoreCase) >= 0);
             }
+        }
+
+        public static string Names()
+        {
+            lock (Lock) { EnsureLoaded(); return string.Join(", ", All.Select(x => x.Label).ToArray()); }
+        }
+
+        // writes the target's objects into the two files, each re-read right before its own write. Caller holds Lock.
+        static void Apply(Slot target)
+        {
+            bool b;
+            string cred = ReadText(CredPath, out b);
+            string c2 = Json.Set(cred, "claudeAiOauth", target.Cred);
+            if (c2 == null) throw new InvalidDataException("claudeAiOauth not found");
+            if (c2 != cred) WriteText(CredPath, c2, b);
+            ApplyAccount(target);
+        }
+
+        static void ApplyAccount(Slot target)
+        {
+            bool b;
+            string conf = ReadText(ConfPath, out b);
+            string a2 = Json.Set(conf, "oauthAccount", target.Account);
+            if (a2 == null) throw new InvalidDataException("oauthAccount not found");
+            if (a2 != conf) WriteText(ConfPath, a2, b);
+        }
+
+        // Running sessions on Windows stat ~/.claude/.credentials.json before each request and drop their cached token
+        // when its mtime changes, so they move to the new login on their next request. Before any refresh they also
+        // re-read the file and adopt a token that differs from theirs, so they do not write the old account back.
+        // ~/.claude.json is rewritten very often by running sessions: the switch retries, and verifies each attempt.
+        public static bool Switch(Slot target, out string msg)
+        {
+            msg = null;
+            lock (Lock)
+            {
+                EnsureLoaded();
+                string why = "could not read the Claude login files";
+                for (int attempt = 0; attempt < 6; attempt++)
+                {
+                    if (attempt > 0) Thread.Sleep(400 + 200 * attempt);
+                    LiveLogin l = ReadLive();
+                    if (l == null) continue;
+                    LiveAcct = l.Acct; LiveOrg = l.Org;
+                    if (target.Same(l.Acct, l.Org) && l.Consistent) { msg = "already on " + target.Label; return true; }
+                    if (target.Cred == null || target.Account == null) { msg = "the " + target.Label + " slot is incomplete"; return false; }
+                    Slot outgoing = target.Same(l.Acct, l.Org) ? null : All.FirstOrDefault(x => x.Same(l.Acct, l.Org));
+                    try
+                    {
+                        Capture(l);   // the outgoing login goes back into its slot first (refresh tokens rotate)
+                        if (!backedUp)
+                        {
+                            File.Copy(CredPath, CredPath + ".bak", true);
+                            File.Copy(ConfPath, ConfPath + ".bak", true);
+                            backedUp = true;
+                        }
+                        Apply(target);
+                    }
+                    catch (Exception ex) { why = "write failed: " + ex.GetType().Name; continue; }
+                    Thread.Sleep(300);
+                    LiveLogin after = ReadLive();
+                    if (after != null && target.Same(after.Acct, after.Org) && after.Consistent)
+                    {
+                        LiveAcct = after.Acct; LiveOrg = after.Org;
+                        LastOutgoing = outgoing;
+                        StartGuard(outgoing, target, 60);
+                        WriteCache();
+                        return true;
+                    }
+                    why = "a running Claude rewrote the login files; tried " + (attempt + 1) + " times";
+                }
+                msg = why;
+                return false;
+            }
+        }
+
+        public static Slot LastOutgoing;
+        public static string GuardLog = "";
+        static int guardGen;
+
+        public static void StartGuard(Slot outgoing, Slot target, int seconds)
+        {
+            int gen = Interlocked.Increment(ref guardGen);
+            var t = new Thread(delegate () { RunGuard(gen, outgoing, target, seconds); });
+            t.IsBackground = true;
+            t.Start();
+        }
+
+        // For a while after a switch: if a running session on the old account writes its login back, that newer token
+        // is saved into the old slot (so the old account stays signed in) and the new login is put back. A token that
+        // is right but an ~/.claude.json that names another account gets oauthAccount put back.
+        public static void RunGuard(int gen, Slot outgoing, Slot target, int seconds)
+        {
+            DateTime end = DateTime.UtcNow.AddSeconds(seconds);
+            int fixes = 0;
+            GuardLog = "watching " + seconds + " s after the switch to " + target.Label;
+            while (DateTime.UtcNow < end)
+            {
+                Thread.Sleep(400);
+                lock (Lock)
+                {
+                    if (gen != guardGen) return;   // a newer switch has its own guard
+                    LiveLogin l = ReadLive();
+                    if (l == null) continue;
+                    try
+                    {
+                        if (target.Same(l.Acct, l.Org))
+                        {
+                            Capture(l);   // keeps the target slot current if a session refreshed it
+                            if (!l.Consistent && l.Account != null) { ApplyAccount(target); fixes++; GuardLog = "put oauthAccount back (" + fixes + " fixes)"; }
+                            continue;
+                        }
+                        if (outgoing != null && outgoing.Same(l.Acct, l.Org))
+                        {
+                            Capture(l);   // the newer token of the old account goes into its slot first
+                            Apply(target);
+                            fixes++;
+                            GuardLog = "caught a write-back of " + outgoing.Label + ", saved its token and put " + target.Label + " back (" + fixes + " fixes)";
+                            continue;
+                        }
+                        GuardLog = "stopped: another login appeared (claude /login?)";
+                        return;
+                    }
+                    catch (Exception ex) { GuardLog = "guard error " + ex.GetType().Name; }
+                }
+            }
+            GuardLog = "done: " + fixes + " fix(es) in " + seconds + " s after the switch to " + target.Label;
+        }
+
+        // %LOCALAPPDATA%\BatteryFloat\accounts-status.txt: labels and usage for --accounts and tab completion (no tokens)
+        public static string CachePath { get { return Path.Combine(Settings.Dir, "accounts-status.txt"); } }
+
+        public static void WriteCache()
+        {
+            if (homeOverride != null) return;
+            try
+            {
+                var sb = new StringBuilder();
+                foreach (Slot s in Snapshot())
+                    sb.AppendLine(string.Join("\t", new[] { s.Label, s.Email, s.OrgName, IsLive(s) ? "1" : "0",
+                        s.U5.ToString("0.#", CultureInfo.InvariantCulture), s.U7.ToString("0.#", CultureInfo.InvariantCulture),
+                        s.R5 == DateTime.MinValue ? "" : s.R5.ToString("o"), s.R7 == DateTime.MinValue ? "" : s.R7.ToString("o"),
+                        s.State, s.Note, s.UsageAt == DateTime.MinValue ? "" : s.UsageAt.ToString("o") }));
+                Directory.CreateDirectory(Settings.Dir);
+                File.WriteAllText(CachePath + ".tmp", sb.ToString(), new UTF8Encoding(false));
+                if (File.Exists(CachePath)) File.Replace(CachePath + ".tmp", CachePath, null, true);
+                else File.Move(CachePath + ".tmp", CachePath);
+            }
+            catch { }
         }
 
         // batteryfloat.exe --check-login F: read-only check that the splice keeps both login files byte-for-byte
@@ -1584,24 +1755,48 @@ namespace BatteryFloat
             if (r != null && DateTime.TryParse(r, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out t)) reset = t.ToLocalTime();
         }
 
+        // Usage calls and token refreshes use no inference, so they do not count against any limit. The Lock is held
+        // only around file reads and refreshes, never across a usage call, so the switch guard is never held up.
         public static void PollAll()
+        {
+            bool created;
+            Sync(out created);
+            foreach (Slot s in Snapshot())
+            {
+                try { Poll(s); }
+                catch (Exception ex) { s.Note = "error " + ex.GetType().Name; }
+            }
+            WriteCache();
+        }
+
+        static bool LiveNow(Slot s)
+        {
+            LiveLogin l = ReadLive();
+            return l != null && s.Same(l.Acct, l.Org);
+        }
+
+        // refreshes a slot that is not live, re-checked under the Lock so the app and Claude Code never refresh the
+        // same token: Claude Code owns the live login, the app only ever refreshes the others
+        static bool RefreshIfNotLive(Slot s, out string why)
         {
             lock (Lock)
             {
-                bool created;
-                LiveLogin l = Sync(out created);
-                foreach (Slot s in All.ToArray())
-                {
-                    try { Poll(s, l); }
-                    catch (Exception ex) { s.Note = "error " + ex.GetType().Name; }
-                }
+                if (LiveNow(s)) { why = null; return false; }
+                return Refresh(s, out why);
             }
         }
 
-        static void Poll(Slot s, LiveLogin l)
+        static void Poll(Slot s)
         {
-            bool live = l != null && s.Same(l.Acct, l.Org);
-            var c = Json.Parse(live ? l.Cred : s.Cred);
+            bool live;
+            string credRaw;
+            lock (Lock)
+            {
+                LiveLogin l = ReadLive();
+                live = l != null && s.Same(l.Acct, l.Org);
+                credRaw = live ? l.Cred : s.Cred;
+            }
+            var c = Json.Parse(credRaw);
             if (c == null) { s.State = "sign in again"; return; }
             string why;
             long exp = Json.Long(c, "expiresAt");
@@ -1614,14 +1809,14 @@ namespace BatteryFloat
                     if (s.UsageAt == DateTime.MinValue) s.State = "idle";
                     return;
                 }
-                if (!Refresh(s, out why)) { SetProblem(s, why); return; }
+                if (!RefreshIfNotLive(s, out why)) { if (why != null) SetProblem(s, why); return; }
                 c = Json.Parse(s.Cred);
             }
             int st;
             string body = Http("GET", UsageUrl, Json.Str(c, "accessToken"), null, out st);
             if (st == 401 && !live)
             {
-                if (!Refresh(s, out why)) { SetProblem(s, why); return; }
+                if (!RefreshIfNotLive(s, out why)) { if (why != null) SetProblem(s, why); return; }
                 c = Json.Parse(s.Cred);
                 body = Http("GET", UsageUrl, Json.Str(c, "accessToken"), null, out st);
             }
@@ -1643,6 +1838,208 @@ namespace BatteryFloat
         {
             if (why == "sign in again" || s.UsageAt == DateTime.MinValue) s.State = why;
             else s.Note = why;   // keep the last numbers through a network blip
+        }
+    }
+
+    // ---------------------------------------------------------------- command line: --switch, --accounts (and the guard)
+
+    static class Cli
+    {
+        [StructLayout(LayoutKind.Sequential)]
+        public struct COPYDATASTRUCT { public IntPtr dwData; public int cbData; public IntPtr lpData; }
+        public static readonly IntPtr Tag = new IntPtr(0x42435357);   // "BCSW"
+
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr FindWindowW(string cls, string title);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern IntPtr SendMessageTimeoutW(IntPtr h, int msg, IntPtr w, ref COPYDATASTRUCT l, int flags, int timeout, out IntPtr result);
+
+        public static string ResultPath { get { return Path.Combine(Settings.Dir, "last-switch.txt"); } }
+        public const string RunningNote = "Running claude sessions move to it on their next request.";
+
+        // exit codes: 0 switched (or already there), 1 failed, 2 no such slot
+        public static int Switch(string name)
+        {
+            IntPtr h = FindWindowW(null, "Battery Float");
+            if (h != IntPtr.Zero)
+            {
+                // a running instance owns the files and the bar: hand it the request
+                string req = "switch\t" + name;
+                IntPtr buf = Marshal.StringToHGlobalUni(req);
+                try
+                {
+                    var cds = new COPYDATASTRUCT();
+                    cds.dwData = Tag; cds.cbData = (req.Length + 1) * 2; cds.lpData = buf;
+                    IntPtr res;
+                    try { File.Delete(ResultPath); } catch { }
+                    if (SendMessageTimeoutW(h, 0x004A, IntPtr.Zero, ref cds, 0x0002, 30000, out res) != IntPtr.Zero)
+                    {
+                        string line = "";
+                        try { line = File.ReadAllText(ResultPath).Trim(); } catch { }
+                        Console.WriteLine(line.Length > 0 ? line : "Battery Code answered " + res.ToInt32());
+                        return res.ToInt32();
+                    }
+                }
+                finally { Marshal.FreeHGlobal(buf); }
+            }
+            int code;
+            Console.WriteLine(DoSwitch(name, out code, true));
+            return code;
+        }
+
+        public static string DoSwitch(string name, out int code, bool spawnGuard)
+        {
+            Slot t = Accounts.Find(name);
+            if (t == null) { code = 2; return "No Claude slot named '" + name + "' (saved: " + Accounts.Names() + ")"; }
+            string msg;
+            bool ok = Accounts.Switch(t, out msg);
+            code = ok ? 0 : 1;
+            if (!ok) return "Could not switch Claude to " + t.Label + ": " + msg;
+            if (msg != null) return "Claude is " + msg + " (" + t.Email + " / " + t.OrgName + ")";
+            if (spawnGuard)
+                try
+                {
+                    // this process exits now: a hidden copy keeps the guard running for 60 s
+                    Slot o = Accounts.LastOutgoing;
+                    var psi = new ProcessStartInfo(Application.ExecutablePath,
+                        "--guard \"" + (o == null ? "-" : o.File) + "\" \"" + t.File + "\" 60");
+                    psi.UseShellExecute = false; psi.CreateNoWindow = true;
+                    Process.Start(psi);
+                }
+                catch { }
+            return "Switched Claude to " + t.Label + " (" + t.Email + " / " + t.OrgName + "). " + RunningNote;
+        }
+
+        public static int Guard(string outgoingFile, string targetFile, int seconds)
+        {
+            bool created;
+            Accounts.Sync(out created);
+            List<Slot> all = Accounts.Snapshot();
+            Slot o = all.FirstOrDefault(x => string.Equals(x.File, outgoingFile, StringComparison.OrdinalIgnoreCase));
+            Slot t = all.FirstOrDefault(x => string.Equals(x.File, targetFile, StringComparison.OrdinalIgnoreCase));
+            if (t == null) return 2;
+            Accounts.RunGuard(0, o, t, seconds);
+            return 0;
+        }
+
+        public static int List()
+        {
+            bool fresh = File.Exists(Accounts.CachePath) && (DateTime.Now - File.GetLastWriteTime(Accounts.CachePath)).TotalMinutes < 15;
+            if (!fresh) Accounts.PollAll();   // no instance has polled lately: ask the usage endpoint here
+            else { bool c; Accounts.Sync(out c); }
+            string[] lines;
+            try { lines = File.ReadAllLines(Accounts.CachePath); } catch { lines = new string[0]; }
+            var live = Accounts.Snapshot().FirstOrDefault(x => Accounts.IsLive(x));
+            if (lines.Length == 0) { Console.WriteLine("No Claude account saved yet: sign in with claude /login, then Battery Code saves it."); return 2; }
+            foreach (string l in lines)
+            {
+                string[] p = l.Split('\t');
+                if (p.Length < 11) continue;
+                bool isLive = live != null && p[0] == live.Label && p[1] == live.Email;
+                string usage;
+                if (p[8].Length > 0) usage = p[8];
+                else if (p[10].Length == 0) usage = "no usage yet";
+                else usage = "5h " + Pct(p[4]) + Resets(p[6]) + "   7d " + Pct(p[5]) + Resets(p[7]) + (p[9].Length > 0 ? "   (" + p[9] + ")" : "");
+                Console.WriteLine(string.Format("{0} {1,-10} {2} / {3}   {4}", isLive ? "*" : " ", p[0], p[1], p[2], usage));
+            }
+            Console.WriteLine("* = live for terminal claude and headless jobs. " + RunningNote);
+            return 0;
+        }
+
+        static string Pct(string v)
+        {
+            double d;
+            return double.TryParse(v, NumberStyles.Float, CultureInfo.InvariantCulture, out d) && d >= 0 ? Math.Round(d) + "%" : "-";
+        }
+
+        static string Resets(string iso)
+        {
+            DateTime t;
+            if (string.IsNullOrEmpty(iso) || !DateTime.TryParse(iso, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind, out t)) return "";
+            TimeSpan d = t.ToLocalTime() - DateTime.Now;
+            if (d.TotalMinutes < 1) return " (resets now)";
+            if (d.TotalHours < 1) return " (resets in " + (int)d.TotalMinutes + "m)";
+            if (d.TotalHours < 24) return " (resets in " + (int)d.TotalHours + "h " + d.Minutes + "m)";
+            return " (resets in " + (int)d.TotalDays + "d " + d.Hours + "h)";
+        }
+
+        // --test-guard F: the switch + guard on made-up login files in a temp folder (fake tokens, no network, the real
+        // login is never touched). Simulates a running session that writes the old account back, and checks the guard.
+        public static int TestGuard(string outFile)
+        {
+            var sb = new StringBuilder();
+            string tmp = Path.Combine(Path.GetTempPath(), "bc-guardtest-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            bool pass = true;
+            try
+            {
+                Directory.CreateDirectory(Path.Combine(tmp, ".claude"));
+                Accounts.UseTestFolder(tmp);
+                string cred = Path.Combine(tmp, ".claude", ".credentials.json"), conf = Path.Combine(tmp, ".claude.json");
+                Func<string, string, string> credOf = delegate (string who, string rt)
+                {
+                    return "{\"mcpOAuth\":{\"plugin:x\":{\"keep\":\"me\"}},\"claudeAiOauth\":{\"accessToken\":\"fake-at-" + rt + "\",\"refreshToken\":\"fake-" + rt +
+                        "\",\"expiresAt\":4102444800000,\"scopes\":[\"user:inference\"],\"subscriptionType\":\"max\",\"accountUuid\":\"acct-" + who +
+                        "\",\"organizationUuid\":\"org-" + who + "\"}}";
+                };
+                Func<string, string> confOf = delegate (string who)
+                {
+                    return "{\n  \"numStartups\": 7,\n  \"oauthAccount\": {\n    \"accountUuid\": \"acct-" + who + "\",\n    \"emailAddress\": \"" + who +
+                        "@example.test\",\n    \"organizationUuid\": \"org-" + who + "\",\n    \"organizationName\": \"Org " + who +
+                        "\",\n    \"planDisplayName\": \"Plan" + who + "\"\n  },\n  \"projects\": {}\n}\n";
+                };
+                Func<string, string> rtOf = delegate (string file)
+                {
+                    var c = Json.Parse(Json.Get(File.ReadAllText(file), "claudeAiOauth"));
+                    return Json.Str(c, "refreshToken");
+                };
+                bool created;
+                File.WriteAllText(cred, credOf("A", "A1")); File.WriteAllText(conf, confOf("A"));
+                Accounts.Sync(out created);
+                File.WriteAllText(cred, credOf("B", "B1")); File.WriteAllText(conf, confOf("B"));
+                Accounts.Sync(out created);
+                List<Slot> all = Accounts.Snapshot();
+                Slot a = all.First(x => x.Acct == "acct-A"), b = all.First(x => x.Acct == "acct-B");
+                Check(sb, ref pass, "two slots saved", all.Count == 2);
+
+                // the live session rotated B's token just before the switch: the switch must save it first
+                File.WriteAllText(cred, credOf("B", "B2"));
+                DateTime m0 = File.GetLastWriteTimeUtc(cred);
+                Thread.Sleep(50);
+                string msg;
+                bool ok = Accounts.Switch(a, out msg);
+                Check(sb, ref pass, "switch B -> A", ok && msg == null);
+                Check(sb, ref pass, "credentials name A, mcpOAuth kept", rtOf(cred) == "fake-A1" && File.ReadAllText(cred).Contains("\"keep\":\"me\""));
+                Check(sb, ref pass, ".claude.json names A, other keys kept", File.ReadAllText(conf).Contains("acct-A") && File.ReadAllText(conf).Contains("\"numStartups\": 7"));
+                Check(sb, ref pass, "credentials mtime changed (running sessions re-read)", File.GetLastWriteTimeUtc(cred) > m0);
+                Check(sb, ref pass, "outgoing B slot holds the newest token B2", Json.Str(Json.Parse(b.Cred), "refreshToken") == "fake-B2");
+
+                // a running B session refreshes once more and writes B back over the switch
+                File.WriteAllText(cred, credOf("B", "B3")); File.WriteAllText(conf, confOf("B"));
+                Thread.Sleep(2500);
+                Check(sb, ref pass, "guard saved B's newer token B3 into the B slot", Json.Str(Json.Parse(b.Cred), "refreshToken") == "fake-B3");
+                Check(sb, ref pass, "guard put A back in both files", rtOf(cred) == "fake-A1" && File.ReadAllText(conf).Contains("acct-A"));
+
+                // a session rewrites ~/.claude.json from a stale copy (old oauthAccount) while the token stays A
+                File.WriteAllText(conf, confOf("B"));
+                Thread.Sleep(2500);
+                Check(sb, ref pass, "guard put oauthAccount A back", File.ReadAllText(conf).Contains("acct-A") && rtOf(cred) == "fake-A1");
+                sb.AppendLine("guard: " + Accounts.GuardLog);
+            }
+            catch (Exception ex) { sb.AppendLine("error " + ex.GetType().Name + ": " + ex.Message); pass = false; }
+            finally
+            {
+                Accounts.StopGuard();
+                Thread.Sleep(600);
+                try { Directory.Delete(tmp, true); } catch { }
+            }
+            sb.AppendLine(pass ? "PASS" : "FAIL");
+            File.WriteAllText(outFile, sb.ToString());
+            return pass ? 0 : 1;
+        }
+
+        static void Check(StringBuilder sb, ref bool pass, string what, bool ok)
+        {
+            sb.AppendLine((ok ? "ok    " : "FAIL  ") + what);
+            if (!ok) pass = false;
         }
     }
 
@@ -1719,6 +2116,7 @@ namespace BatteryFloat
             using (Graphics g = Graphics.FromHwnd(IntPtr.Zero)) s = g.DpiX / 96f;
             MakeFonts();
             BuildMenu();
+            BuildPicker();
             RefreshItems(true);
             if (pinned) { open = true; prog = 1f; }
             awake = cfg.RestorePending;
@@ -1808,7 +2206,7 @@ namespace BatteryFloat
         bool demo, awake, dragOver;
         int targetsBusy, acctBusy;
         long peekUntil = -1;
-        int pushX, pushY;
+        int pushX, pushY, pushH;
         System.Windows.Forms.Timer acctTimer;
         System.Threading.Timer syncDebounce;
         FileSystemWatcher credWatch, confWatch;
@@ -1846,7 +2244,18 @@ namespace BatteryFloat
 
             var first = new System.Windows.Forms.Timer();
             first.Interval = 4000;
-            first.Tick += delegate { first.Stop(); first.Dispose(); StartAccountPoll(); RefreshTargets(); };
+            first.Tick += delegate
+            {
+                first.Stop(); first.Dispose();
+                RefreshTargets();
+                // the usage endpoint rate-limits hard: skip the start-up poll when one ran in the last few minutes
+                if (!File.Exists(Accounts.CachePath) || (DateTime.Now - File.GetLastWriteTime(Accounts.CachePath)).TotalMinutes > 4) StartAccountPoll();
+                else
+                {
+                    lastAcctPoll = DateTime.Now;
+                    ThreadPool.QueueUserWorkItem(delegate { bool c; try { Accounts.Sync(out c); } catch { } Post(delegate { OnAccounts(false); }); });
+                }
+            };
             first.Start();
 
             // keep the live login's slot current whenever Claude Code rewrites its files (refresh tokens rotate)
@@ -2058,12 +2467,12 @@ namespace BatteryFloat
                 if (c.State.Length > 0 || (DateTime.Now - c.UsageAt).TotalMinutes > 15) continue;
                 if (c.U5 >= 95 || c.U7 >= 95) continue;
                 autoQuietUntil = DateTime.Now.AddMinutes(10);
-                DoSwitch(c, cur.Label + " at " + Math.Round(worst) + "%");
+                DoSwitch(c, cur.Label + " at " + Math.Round(worst) + "%", true);
                 return;
             }
         }
 
-        void DoSwitch(Slot target, string reason)
+        void DoSwitch(Slot target, string reason, bool flash)
         {
             ThreadPool.QueueUserWorkItem(delegate
             {
@@ -2073,12 +2482,11 @@ namespace BatteryFloat
                 catch (Exception ex) { ok = false; msg = ex.GetType().Name; }
                 Post(delegate
                 {
-                    if (ok && msg == null) Notice("Switched Claude to " + target.Label + (reason != null ? ": " + reason : "") + ". New terminal sessions use it.");
+                    if (ok && msg == null) Notice("Switched Claude to " + target.Label + (reason != null ? ": " + reason : "") + ". " + Cli.RunningNote);
                     else if (ok) Notice("Claude is " + msg);
                     else Notice("Could not switch Claude to " + target.Label + ": " + msg);
                     OnAccounts(false);
-                    if (reason != null) Peek();
-                    StartAccountPoll();
+                    if (reason != null || flash) { Peek(); Flash(); }
                 });
             });
         }
@@ -2147,7 +2555,7 @@ namespace BatteryFloat
         // ---- layout + drawing of the new rows
 
         float DevW() { return items.Count * SegW * s; }
-        float CtlW() { return (AwakeW + slots.Count * AccW + targets.Count * TgtW) * s; }
+        float CtlW() { return (AwakeW + (slots.Count > 0 ? AccW : 0) + targets.Count * TgtW) * s; }
         int ShelfShown() { return Math.Min(shelf.Count, ShelfMax); }
         float ShelfW() { return (ShelfShown() * ChipW + (shelf.Count > ShelfMax ? 64 : 0)) * s; }
 
@@ -2218,14 +2626,13 @@ namespace BatteryFloat
             }
         }
 
-        void DrawControls(Graphics g, float ox, float y, float a)
+        float DrawControls(Graphics g, float ox, float y, float a)
         {
             float inner = We - PadX * s * 2;
-            if (items.Count > 0) HLine(g, ox + PadX * s, y, inner, a);
             float x = ox + PadX * s + (inner - CtlW()) / 2f;
+            if (slots.Count > 0) { DrawPicker(g, x, y, a); x += AccW * s; VLine(g, x, y, CtlH * s, a); }
             DrawAwake(g, x, y, a);
             x += AwakeW * s;
-            foreach (Slot sl in slots) { VLine(g, x, y, CtlH * s, a); DrawAccount(g, sl, x, y, a); x += AccW * s; }
             foreach (Target t in targets) { VLine(g, x, y, CtlH * s, a); DrawTarget(g, t, x, y, a); x += TgtW * s; }
             y += CtlH * s;
             if (shelf.Count > 0)
@@ -2240,6 +2647,7 @@ namespace BatteryFloat
             string hint = HintText();
             DrawText(g, hint, fDetail, hint == AwakeHint ? Color.FromArgb(255, 130, 120) : cDetail, a,
                 new RectangleF(ox + PadX * s, y, inner, HintH * s), sfCenter);
+            return y + HintH * s;
         }
 
         string HintText()
@@ -2288,44 +2696,13 @@ namespace BatteryFloat
         {
             using (var p = new Pen(A(cTrack, a), w)) g.DrawEllipse(p, cx - r, cy - r, 2 * r, 2 * r);
             if (pct <= 0) return;
-            Color c = pct >= 90 ? cRed : (pct >= 75 ? cAmber : cGreen);
+            Color c = UsageColor(pct);
             using (var p = new Pen(A(c, a), w))
             {
                 p.StartCap = LineCap.Round;
                 p.EndCap = LineCap.Round;
                 g.DrawArc(p, cx - r, cy - r, 2 * r, 2 * r, -90, (float)(360 * Math.Min(100, pct) / 100));
             }
-        }
-
-        void DrawAccount(Graphics g, Slot sl, float x, float y, float a)
-        {
-            bool live = Accounts.IsLive(sl);
-            string id = "acc:" + sl.File;
-            var r = new RectangleF(x + 4 * s, y + 4 * s, AccW * s - 8 * s, CtlH * s - 8 * s);
-            if (live) FillRound(g, r, A(Color.FromArgb(22, 255, 255, 255), a));
-            else if (hoverId == id) FillRound(g, r, A(Color.FromArgb(34, 255, 255, 255), a));
-            bool bad = sl.State.Length > 0;
-            float rcx = x + 29 * s, rcy = y + CtlH * s / 2f;
-            DrawRing(g, rcx, rcy, 15 * s, 3.4f * s, bad ? -1 : sl.U5, a);   // outer: 5 h
-            DrawRing(g, rcx, rcy, 9 * s, 3f * s, bad ? -1 : sl.U7, a);      // inner: 7 d
-            float tx = x + 52 * s, tw = AccW * s - 58 * s;
-            StringFormat near = Near();
-            string label = sl.Label + (live ? "  ●" : "");
-            DrawText(g, label, fName, live ? cText : cName, a, new RectangleF(tx, y + 5 * s, tw, 18 * s), near);
-            string l2, l3;
-            if (bad) { l2 = sl.State; l3 = sl.Email; }
-            else if (sl.UsageAt == DateTime.MinValue) { l2 = "5h …"; l3 = "7d …"; }
-            else { l2 = UsageLine("5h", sl.U5, sl.R5); l3 = UsageLine("7d", sl.U7, sl.R7); }
-            DrawText(g, l2, fDetail, bad ? cAmber : cDetail, a, new RectangleF(tx, y + 23 * s, tw, 15 * s), near);
-            DrawText(g, l3, fDetail, cDetail, a, new RectangleF(tx, y + 37 * s, tw, 15 * s), near);
-            string tip;
-            if (live)
-                tip = "Terminal Claude uses " + sl.Label + " (" + sl.Email + "). Rings: outer 5h, inner 7d." + (sl.Note.Length > 0 ? " " + sl.Note + "." : "");
-            else if (bad && sl.State == "sign in again")
-                tip = sl.Label + ": sign in again with claude /login in a terminal, then Save current login";
-            else
-                tip = "Click to switch terminal Claude to " + sl.Label + " (" + sl.Email + "). New sessions use it; running ones keep theirs for now.";
-            AddHit(r, id, tip, live ? null : (Action)delegate { DoSwitch(sl, null); });
         }
 
         void DrawTarget(Graphics g, Target t, float x, float y, float a)
@@ -2375,6 +2752,175 @@ namespace BatteryFloat
             AddHit(xr, "x:" + it.FilePath, "Remove " + it.Name + " from the shelf", delegate { RemoveShelf(it); });
         }
 
+        // ---- account picker: the bar shows only the live account; a click drops down the others
+
+        sealed class DarkColors : ProfessionalColorTable
+        {
+            static readonly Color Bg = Color.FromArgb(255, 22, 22, 26), Sel = Color.FromArgb(255, 48, 48, 56), Line = Color.FromArgb(255, 62, 62, 70);
+            public override Color ToolStripDropDownBackground { get { return Bg; } }
+            public override Color ImageMarginGradientBegin { get { return Bg; } }
+            public override Color ImageMarginGradientMiddle { get { return Bg; } }
+            public override Color ImageMarginGradientEnd { get { return Bg; } }
+            public override Color MenuBorder { get { return Line; } }
+            public override Color MenuItemBorder { get { return Sel; } }
+            public override Color MenuItemSelected { get { return Sel; } }
+            public override Color MenuItemSelectedGradientBegin { get { return Sel; } }
+            public override Color MenuItemSelectedGradientEnd { get { return Sel; } }
+            public override Color MenuItemPressedGradientBegin { get { return Sel; } }
+            public override Color MenuItemPressedGradientEnd { get { return Sel; } }
+            public override Color SeparatorDark { get { return Line; } }
+            public override Color SeparatorLight { get { return Bg; } }
+        }
+
+        ContextMenuStrip picker;
+        Font fChevron;
+        DateTime flashUntil = DateTime.MinValue;
+        System.Windows.Forms.Timer flashTimer;
+        bool hotkeyOk;
+        public static bool FakeDevices;   // --pinned-demo: made-up devices for screenshots
+
+        void BuildPicker()
+        {
+            picker = new ContextMenuStrip();
+            picker.Renderer = new ToolStripProfessionalRenderer(new DarkColors());
+            picker.Font = new Font("Segoe UI", 10f);
+            picker.ShowImageMargin = true;
+            picker.ImageScalingSize = new Size((int)(22 * s), (int)(22 * s));
+            picker.Closed += delegate { Render(); };
+        }
+
+        Slot LiveSlot() { return slots.FirstOrDefault(x => Accounts.IsLive(x)); }
+
+        // used % against the batteries' thresholds on what is left: red under 30% left, amber under 50% left
+        static Color UsageColor(double used)
+        {
+            double left = 100 - used;
+            if (left < 30) return cRed;
+            if (left < 50) return cAmber;
+            return cGreen;
+        }
+
+        Bitmap RingIcon(Slot t)
+        {
+            int px = (int)(22 * s);
+            var b = new Bitmap(px, px, PixelFormat.Format32bppArgb);
+            using (Graphics g = Graphics.FromImage(b))
+            {
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                DrawRing(g, px / 2f, px / 2f, px / 2f - 3 * s, 3 * s, t.State.Length > 0 ? -1 : t.U5, 1f);
+            }
+            return b;
+        }
+
+        static string Brief(Slot t)
+        {
+            if (t.State.Length > 0) return t.State;
+            if (t.UsageAt == DateTime.MinValue) return "no usage yet";
+            string r = UsageLine("5h", t.U5, t.R5) + "     7d " + Math.Round(Math.Max(0, t.U7)) + "%";
+            if (t.Note.Length > 0) r += "   (" + t.Note + ")";
+            return r;
+        }
+
+        void OpenPicker(RectangleF r)
+        {
+            foreach (ToolStripItem old in picker.Items) if (old.Image != null) old.Image.Dispose();
+            picker.Items.Clear();
+            foreach (Slot sl in slots.Where(x => !Accounts.IsLive(x)))
+            {
+                Slot t = sl;
+                var mi = new ToolStripMenuItem(t.Label + "      " + Brief(t), RingIcon(t), delegate { DoSwitch(t, null, false); });
+                mi.ForeColor = t.State.Length > 0 ? cAmber : cText;
+                mi.ToolTipText = t.Email + " / " + t.OrgName;
+                picker.Items.Add(mi);
+            }
+            if (picker.Items.Count == 0)
+            {
+                var none = new ToolStripMenuItem("No other saved account: sign in with claude /login");
+                none.Enabled = false;
+                picker.Items.Add(none);
+            }
+            picker.Items.Add(new ToolStripSeparator());
+            var save = new ToolStripMenuItem("Save current Claude login as a slot", null, delegate { SaveLoginNow(); });
+            save.ForeColor = cName;
+            picker.Items.Add(save);
+            Native.SetForegroundWindow(Handle);
+            picker.Show(new Point(pushX + (int)r.Left, pushY + Math.Max(pushH, (int)r.Bottom) + (int)(4 * s)));
+            Render();
+        }
+
+        void Flash()
+        {
+            flashUntil = DateTime.Now.AddSeconds(4);
+            if (flashTimer == null)
+            {
+                flashTimer = new System.Windows.Forms.Timer();
+                flashTimer.Interval = 70;
+                flashTimer.Tick += delegate { Render(); if (DateTime.Now >= flashUntil) flashTimer.Stop(); };
+            }
+            flashTimer.Start();
+        }
+
+        void HotkeyNext()
+        {
+            Slot n = null;
+            if (slots.Count >= 2)
+            {
+                int li = slots.FindIndex(x => Accounts.IsLive(x));
+                n = slots[(li + 1) % slots.Count];
+            }
+            if (n == null) { Notice("Only one Claude account is saved"); Peek(); Flash(); return; }
+            DoSwitch(n, null, true);
+        }
+
+        protected override void OnHandleCreated(EventArgs e)
+        {
+            base.OnHandleCreated(e);
+            if (!demo && !pinned) hotkeyOk = Native.RegisterHotKey(Handle, 0xBC01, 0x4000 | 0x1 | 0x2 | 0x4, 0x43);   // Ctrl+Alt+Shift+C
+        }
+
+        void DrawPicker(Graphics g, float x, float y, float a)
+        {
+            Slot sl = LiveSlot();
+            const string id = "picker";
+            var r = new RectangleF(x + 4 * s, y + 4 * s, AccW * s - 8 * s, CtlH * s - 8 * s);
+            if (DateTime.Now < flashUntil)
+            {
+                float k = 0.5f + 0.5f * (float)Math.Sin(clock.ElapsedMilliseconds / 120.0);
+                FillRound(g, r, A(Color.FromArgb((int)(50 + 80 * k), cAmber), a));
+            }
+            else if (hoverId == id || picker.Visible) FillRound(g, r, A(Color.FromArgb(34, 255, 255, 255), a));
+            bool bad = sl == null || sl.State.Length > 0;
+            float rcx = x + 29 * s, rcy = y + CtlH * s / 2f;
+            DrawRing(g, rcx, rcy, 15 * s, 4f * s, bad ? -1 : sl.U5, a);
+            if (sl != null && !bad && sl.UsageAt != DateTime.MinValue)
+                DrawText(g, Math.Round(Math.Max(0, sl.U5)).ToString(), fDetail, cName, a, new RectangleF(rcx - 12 * s, rcy - 8 * s, 24 * s, 16 * s), sfCenter);
+            float tx = x + 52 * s, tw = AccW * s - 58 * s;
+            StringFormat near = Near();
+            string label = sl == null ? "Claude" : sl.Label;
+            float lw = Math.Min(g.MeasureString(label, fName).Width, tw - 16 * s);
+            DrawText(g, label, fName, cText, a, new RectangleF(tx, y + 5 * s, lw + 2 * s, 18 * s), near);
+            DrawText(g, "", fChevron, cName, a, new RectangleF(tx + lw, y + 6 * s, 14 * s, 16 * s), sfCenter);
+            string l2, l3;
+            if (sl == null) { l2 = slots.Count == 0 ? "no saved login" : "no live login"; l3 = "click to pick"; }
+            else if (bad) { l2 = sl.State; l3 = sl.Email; }
+            else if (sl.UsageAt == DateTime.MinValue) { l2 = "5h …"; l3 = "7d …"; }
+            else { l2 = UsageLine("5h", sl.U5, sl.R5); l3 = UsageLine("7d", sl.U7, sl.R7); }
+            DrawText(g, l2, fDetail, bad ? cAmber : cName, a, new RectangleF(tx, y + 23 * s, tw, 15 * s), near);
+            DrawText(g, l3, fDetail, cDetail, a, new RectangleF(tx, y + 37 * s, tw, 15 * s), near);
+            string tip = sl == null ? "Pick the Claude account for terminal claude and headless jobs"
+                : "Terminal claude and headless jobs use " + sl.Label + " (" + sl.Email + " / " + sl.OrgName + ")" +
+                  (sl.Note.Length > 0 ? ". " + sl.Note : "") + ". Click to switch: " + Cli.RunningNote;
+            AddHit(r, id, tip, delegate { OpenPicker(r); });
+        }
+
+        List<Item> DemoDevices()
+        {
+            return new List<Item> {
+                Bat("AirPods Pro", G_HEADPHONE, 70, "L 70  R 80  Case 40", false),
+                Bat("MX Master 3S", G_MOUSE, 45, null, true),
+                Drv("SanDisk Ultra (E:)", 41, 58) };
+        }
+
         // ---------------- fonts + layout
 
         void MakeFonts()
@@ -2386,6 +2932,7 @@ namespace BatteryFloat
             string ico = FontExists("Segoe Fluent Icons") ? "Segoe Fluent Icons" : "Segoe MDL2 Assets";
             fGlyph = new Font(ico, 18f * s, FontStyle.Regular, GraphicsUnit.Pixel);
             fBolt = new Font(ico, 13f * s, FontStyle.Regular, GraphicsUnit.Pixel);
+            fChevron = new Font(ico, 9f * s, FontStyle.Regular, GraphicsUnit.Pixel);
 
             sfCenter = new StringFormat(StringFormatFlags.NoWrap);
             sfCenter.Alignment = StringAlignment.Center;
@@ -2600,7 +3147,7 @@ namespace BatteryFloat
 
         void RefreshItems(bool force)
         {
-            List<Item> list = Cap(BuildItems());
+            List<Item> list = FakeDevices ? DemoDevices() : Cap(BuildItems());
             var sb = new StringBuilder();
             int low = -1;
             foreach (Item it in list)
@@ -2669,7 +3216,7 @@ namespace BatteryFloat
             }
             else
             {
-                if (Inside(c, We, He, 14 * s) || menu.Visible || dragOver || now < peekUntil) leaveSince = -1;
+                if (Inside(c, We, He, 14 * s) || menu.Visible || picker.Visible || dragOver || now < peekUntil) leaveSince = -1;
                 else if (leaveSince < 0) leaveSince = now;
                 else if (now - leaveSince >= 180) { SetOpen(false); return; }
                 if (prog >= 1f && !demo)
@@ -2828,7 +3375,7 @@ namespace BatteryFloat
                 blend.SourceConstantAlpha = 255;
                 blend.AlphaFormat = 1;          // AC_SRC_ALPHA
                 Native.UpdateLayeredWindow(Handle, screenDc, ref dst, ref size, memDc, ref src, 0, ref blend, 2); // ULW_ALPHA
-                pushX = x; pushY = y;
+                pushX = x; pushY = y; pushH = bmp.Height;
             }
             finally
             {
@@ -2870,15 +3417,20 @@ namespace BatteryFloat
             float sw = SegW * s;
             hits.Clear();
             float dx = demo ? 0 : (We - PadX * s * 2 - DevW()) / 2f;
+            float top = PadTop * s;
+            if (!demo)
+            {
+                top = DrawControls(g, ox, top, alpha);   // controls on top; devices (only when connected) below
+                if (items.Count > 0) HLine(g, ox + PadX * s, top, We - PadX * s * 2, alpha);
+            }
             for (int i = 0; i < items.Count; i++)
             {
-                float x = ox + dx + PadX * s + i * sw, y = PadTop * s;
+                float x = ox + dx + PadX * s + i * sw, y = top;
                 if (i > 0)
                     using (var p = new Pen(A(cTrack, alpha), Math.Max(1f, s)))
                         g.DrawLine(p, x, y + 12 * s, x, y + SegH * s - 12 * s);
                 DrawItem(g, items[i], x, y, alpha);
             }
-            if (!demo) DrawControls(g, ox, PadTop * s + (items.Count > 0 ? SegH * s : 0), alpha);
         }
 
         // Gamepad in outline art (same thin-line style as the other icons), drawn in a 24 x 16 unit box:
@@ -2960,6 +3512,7 @@ namespace BatteryFloat
             demo = true;
             MakeFonts();
             BuildMenu();
+            BuildPicker();
         }
 
         static Item Bat(string name, string glyph, int pct, string detail, bool charging)
@@ -3116,7 +3669,7 @@ namespace BatteryFloat
                 foreach (Slot sl in slots)
                 {
                     Slot t = sl;
-                    var mi = new ToolStripMenuItem("Switch to " + t.Label + "  (" + t.Email + ")", null, delegate { DoSwitch(t, null); });
+                    var mi = new ToolStripMenuItem("Switch to " + t.Label + "  (" + t.Email + ")", null, delegate { DoSwitch(t, null, false); });
                     mi.Checked = Accounts.IsLive(t);
                     miClaude.DropDownItems.Add(mi);
                 }
@@ -3150,6 +3703,24 @@ namespace BatteryFloat
 
         protected override void WndProc(ref Message m)
         {
+            if (m.Msg == 0x004A && !demo)   // WM_COPYDATA from batteryfloat.exe --switch
+            {
+                var cds = (Cli.COPYDATASTRUCT)Marshal.PtrToStructure(m.LParam, typeof(Cli.COPYDATASTRUCT));
+                if (cds.dwData == Cli.Tag)
+                {
+                    string[] req = (Marshal.PtrToStringUni(cds.lpData) ?? "").Split('\t');
+                    int code = 1;
+                    string line = "bad request";
+                    if (req.Length == 2 && req[0] == "switch") line = Cli.DoSwitch(req[1], out code, false);
+                    try { File.WriteAllText(Cli.ResultPath, line, new UTF8Encoding(false)); } catch { }
+                    Notice(line);
+                    OnAccounts(false);
+                    if (code == 0 && line.StartsWith("Switched")) { Peek(); Flash(); }
+                    m.Result = new IntPtr(code);
+                    return;
+                }
+            }
+            if (m.Msg == 0x0312 && m.WParam.ToInt32() == 0xBC01) { HotkeyNext(); return; }   // WM_HOTKEY
             if (m.Msg == 0x0219 && devChange != null) { devChange.Stop(); devChange.Start(); Burst(); } // WM_DEVICECHANGE: drive or device added/removed
             if (m.Msg == 0x0218 && burst != null)   // WM_POWERBROADCAST
             {
@@ -3206,6 +3777,7 @@ namespace BatteryFloat
                         sl.State, sl.Note.Length > 0 ? " note: " + sl.Note : "",
                         sl.UsageAt == DateTime.MinValue ? "never" : AppleScanner.Age((DateTime.Now - sl.UsageAt).TotalSeconds)));
                 if (notice != null) sb.AppendLine("notice: " + notice + "  (" + noticeAt.ToString("HH:mm:ss") + ")");
+                sb.AppendLine("switch guard: " + (Accounts.GuardLog.Length > 0 ? Accounts.GuardLog : "idle") + ";  hotkey Ctrl+Alt+Shift+C " + (hotkeyOk ? "registered" : "not available"));
                 sb.AppendLine("items shown (" + items.Count + "):");
                 foreach (Item it in items)
                     sb.AppendLine("  " + it.Name + "  " + it.Value + (string.IsNullOrEmpty(it.Detail) ? "" : "  " + it.Detail));
@@ -3311,7 +3883,21 @@ namespace BatteryFloat
                 return Dump.Run(args.Length >= 2 ? args[1] : Path.Combine(Path.GetTempPath(), "batteryfloat-dump.txt"));
             if (args.Length >= 2 && args[0] == "--demo") return Island.Demo(args[1]);
             if (args.Length >= 2 && args[0] == "--check-login") { File.WriteAllText(args[1], Accounts.Check()); return 0; }
-            bool pinned = args.Length >= 1 && args[0] == "--pinned";
+            if (args.Length >= 1 && (args[0] == "--switch" || args[0] == "--accounts" || args[0] == "--guard" || args[0] == "--test-guard"))
+            {
+                ServicePointManager.SecurityProtocol = SecurityProtocolType.Tls12 | (SecurityProtocolType)12288;
+                try
+                {
+                    if (args[0] == "--switch") return Cli.Switch(args.Length >= 2 ? args[1] : "next");
+                    if (args[0] == "--accounts") return Cli.List();
+                    if (args[0] == "--test-guard" && args.Length >= 2) return Cli.TestGuard(args[1]);
+                    if (args[0] == "--guard" && args.Length >= 4) return Cli.Guard(args[1], args[2], int.Parse(args[3]));
+                }
+                catch (Exception ex) { Console.WriteLine("Battery Code: " + ex.GetType().Name + " " + ex.Message); return 1; }
+                return 2;
+            }
+            if (args.Length >= 1 && args[0] == "--pinned-demo") Island.FakeDevices = true;
+            bool pinned = args.Length >= 1 && (args[0] == "--pinned" || args[0] == "--pinned-demo");
 
             bool created;
             using (var single = new Mutex(true, @"Local\BatteryFloat.Single", out created))

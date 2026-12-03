@@ -1,9 +1,9 @@
 # <img src="assets/icon.png" alt="" width="40" align="absmiddle"> Battery Code
 
 A small tab under the laptop camera, at the top centre of the screen. It is always there (except during fullscreen apps).
-Hover it and it slides open into an info bar: up to 4 connected battery devices and USB drives, then a row of controls:
-**Keep awake**, your **Claude accounts** with their usage, and **Taildrop** buttons for sending files. Move the mouse away and
-it closes.
+Hover it and it slides open into an info bar. The top row holds the controls: your live **Claude account** with its usage,
+**Keep awake**, and **Taildrop** buttons for sending files. Below it, while anything is connected, a second row shows up to 4
+battery devices and USB drives. Move the mouse away and it closes.
 
 ![The tab under the camera opens on hover into an info bar: batteries in green, amber and red with a charging bolt, then USB drives with free space in blue, amber and red, then both together](assets/showcase.gif)
 
@@ -56,27 +56,60 @@ To build it yourself instead: `tools\build.cmd` (writes `bin\batteryfloat.exe`).
   *queued*, *sending*, *sent to PC* or *failed*; hover a file to see the error. Folders can't be sent (zip them first).
 
 ## Claude accounts (terminal `claude` and headless jobs)
-- **One ring per saved account:** the outer ring is the 5-hour limit, the inner ring is the 7-day limit. Each shows the
-  percent used and the time until it resets. The live account has a dot.
-  - Usage comes from `GET https://api.anthropic.com/api/oauth/usage` every 5 min.
+- **The bar shows only the live account:** one ring for the 5-hour limit, with the percent used and the time until it
+  resets, and the 7-day limit in small text.
+  - Click it for a dropdown of the other saved accounts, each with its 5h / 7d use or its status (*sign in again*,
+    *rate limited*).
+  - Pick one to switch. Esc or a click outside closes the dropdown; the bar stays open while it is up.
+  - Rings use the battery thresholds on what is left: amber under 50% left, red under 30% left.
+  - Usage comes from `GET https://api.anthropic.com/api/oauth/usage` every 5 min. The last numbers are kept in
+    `accounts-status.txt`, so they survive a restart and a rate-limited poll.
 - **Saving accounts.** The terminal login lives in `~/.claude/.credentials.json` (`claudeAiOauth`) and `~/.claude.json`
   (`oauthAccount`). Battery Code saves each login it sees as a slot, encrypted for your Windows user (DPAPI) under
   `%LOCALAPPDATA%\BatteryFloat\accounts`.
-  - It saves on start, every 5 min, whenever Claude Code rewrites those files, or on right-click > Claude accounts >
-    **Save current Claude login as a slot**.
-  - To add an account, run `claude /login` in a terminal with it, then let it be saved.
-- **Switching.** Click an account's ring (or right-click > Claude accounts > Switch to ...).
-  1. It first copies the live login back into its own slot (refresh tokens rotate).
-  2. Then it writes the target into the two files. Only `claudeAiOauth` and `oauthAccount` change; every other byte, including
-     `mcpOAuth`, stays as it was. A `.bak` of each file is made before the first switch of each run.
-  - New sessions use the new account. Sessions already running keep theirs for now.
+  - It saves on start, every 5 min, and whenever Claude Code rewrites those files, so refreshed tokens are always kept.
+  - Right-click > Claude accounts > **Save current Claude login as a slot** saves on demand.
+  - To add an account, run `claude /login` in a terminal with it (not `/logout`), then let it be saved.
+- **Switching** works from the dropdown, from right-click > Claude accounts, with **Ctrl+Alt+Shift+C** (next account, the
+  ring flashes), or from a terminal:
+
+  ```powershell
+  batteryfloat.exe --switch Max        # or Business, Ultra, next; exit 0 = switched, 1 = failed, 2 = no such slot
+  batteryfloat.exe --accounts          # saved accounts, which one is live, 5h / 7d use (never a token)
+  ```
+
+  When the app is running, the command hands the request to it (`WM_COPYDATA`), so one process owns the files and the bar
+  shows the notice. Capture the output (`| Out-String`) to see the one-line answer: the exe has no console window.
+- **What a switch does:**
+  1. It copies the live login back into its own slot first (refresh tokens rotate).
+  2. It writes the target into the two files.
+     - Only `claudeAiOauth` and `oauthAccount` change. Every other byte, including `mcpOAuth`, stays as it was.
+     - `~/.claude.json` is rewritten often by running sessions, so each attempt is re-read, written, and checked. It
+       retries up to 6 times.
+     - A `.bak` of each file is made before the first switch of each run.
+  3. **Running sessions switch too, on their next request.**
+     - Before each request, Claude Code checks the mtime of `.credentials.json`. When it changes, it drops its cached
+       token and reads the file again. Before any refresh it also re-reads the file, and adopts a token that differs
+       from its own instead of writing the old one back.
+     - Tested on 2.1.335: a headless session that was mid-run logged "the credential now belongs to a different
+       principal" on its first request after a switch.
+  4. **Guard.** For 60 s after a switch, it watches the files.
+     - If a session on the old account writes it back, the newer old token is saved into the old slot (so that account
+       stays signed in) and the new login is put back.
+     - If `~/.claude.json` comes back with the old `oauthAccount`, that is put back too.
 - **Auto-switch:** when the live account reaches 95% of its 5-hour or 7-day limit, it switches to the next account in
-  order that is under 95% and briefly opens the bar with a notice ("Switched Claude to Business: Max at 96%").
-  - The order is `account_order` in `settings.ini` (default `Max,Business,Ultra`, matched against each account's plan name;
-    team and enterprise orgs are named Business).
-- **Expired logins.** An account that is not live refreshes its own token with Claude Code's own refresh call. If that
-  refresh is refused, the account shows *sign in again*. The live login is never refreshed by Battery Code: Claude Code does that.
-- The Claude desktop app has its own sign-in and is not affected.
+  order that is under 95%, and the ring flashes with a notice ("Switched Claude to Business: Max at 96%").
+  - The order is `account_order` in `settings.ini` (default `Max,Business,Ultra`, matched against each account's plan
+    name; team and enterprise orgs are named Business).
+- **Every account stays signed in:**
+  - An account that is not live refreshes its own token with Claude Code's own refresh call and saves the new tokens at
+    once.
+  - The live login is never refreshed by Battery Code: Claude Code does that, and the new token is saved to its slot when
+    the file changes.
+  - The check and the refresh run under one lock, so the same token is never refreshed from two places.
+  - If a refresh is refused, the account shows *sign in again*.
+- **No usage is spent:** the usage check and token refresh are not model calls and do not count against any limit.
+- **Not covered:** the Claude desktop app has its own sign-in and is not switched by this.
 
 ## Behaviour
 - The tab opens once the pointer has stayed on it for 120 ms.
@@ -137,6 +170,10 @@ HaloBattery (github.com/HeyOkay/HaloBattery) for those. Thunderbolt/NVMe externa
   the items shown. Right-click > **Diagnostics** rewrites it and opens it in Notepad. Use it when the bar looks wrong;
   `--dump` starts a separate listener, so it cannot see the running app's state.
 - `batteryfloat.exe --pinned`: stays open, for screenshots.
+- `batteryfloat.exe --switch <name|next>`, `--accounts`: see Claude accounts above.
+- `batteryfloat.exe --test-guard <file>`: runs a switch and the guard on made-up login files in a temp folder (fake
+  tokens, no network) and writes PASS or FAIL.
+- `batteryfloat.exe --pinned-demo`: like `--pinned`, with made-up devices.
 - `batteryfloat.exe --check-login <file>`: a read-only check that the account switch can rewrite the two Claude login files
   without changing anything else, and which login is live. It never prints a token.
 - To rebuild the GIF: `batteryfloat.exe --demo <dir>`, then `py -3.13 tools\make_gif.py <dir>`. The result goes to `assets\showcase.gif`.
@@ -148,6 +185,9 @@ HaloBattery (github.com/HeyOkay/HaloBattery) for those. Thunderbolt/NVMe externa
   - `%LOCALAPPDATA%\BatteryFloat\settings.ini` and `live-status.txt`, plus the report or frames you ask for with
     `--dump` / `--demo`.
   - `%LOCALAPPDATA%\BatteryFloat\accounts\*.bin`: the saved Claude logins, DPAPI-encrypted for your Windows user.
+  - `%LOCALAPPDATA%\BatteryFloat\accounts-status.txt` (labels, e-mails and usage of the saved accounts, no tokens) and
+    `last-switch.txt` (the answer to the last `--switch`).
+- **Hotkey**: Ctrl+Alt+Shift+C (switch to the next Claude account), registered while the app runs.
 - **Claude login files** (only when you switch accounts): `~/.claude/.credentials.json` (the `claudeAiOauth` key only) and
   `~/.claude.json` (the `oauthAccount` key only), with a `.bak` of each next to them.
 - **Power settings**: the lid-close action (`SUB_BUTTONS LIDACTION`, AC and DC) of your power plan, only while Keep awake is
