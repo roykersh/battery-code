@@ -16,6 +16,12 @@ There is nothing else to install: Windows 10/11 already ships .NET Framework 4.8
 
 To build it yourself instead: `tools\build.cmd` (writes `bin\batteryfloat.exe`).
 
+Optional, for the extra features:
+- **Drop to send** needs [Tailscale](https://tailscale.com) installed and signed in here and on the devices you send to
+  (PCs, Android or iPhone). Without it the shelf still works, but there are no device buttons.
+- **Claude accounts** needs [Claude Code](https://claude.com/claude-code) (the `claude` CLI) signed in at least once.
+  Without it the account item just says *no saved login*.
+
 ## What the colours mean
 | | Green / blue | Amber | Red |
 |---|---|---|---|
@@ -79,7 +85,22 @@ To build it yourself instead: `tools\build.cmd` (writes `bin\batteryfloat.exe`).
   ```
 
   When the app is running, the command hands the request to it (`WM_COPYDATA`), so one process owns the files and the bar
-  shows the notice. Capture the output (`| Out-String`) to see the one-line answer: the exe has no console window.
+  shows the notice. When it is not running, the command switches by itself and starts a hidden copy that runs the guard
+  (below). Capture the output (`| Out-String`) to see the one-line answer: the exe has no console window.
+
+  Optional PowerShell shortcuts (add to your `$PROFILE`; change the path to where your exe is):
+
+  ```powershell
+  function cswitch {
+      param([Parameter(Position = 0)][string]$Name = 'next')
+      (& 'C:\Tools\battery-float\bin\batteryfloat.exe' --switch $Name | Out-String).Trim()
+  }
+  function caccounts { (& 'C:\Tools\battery-float\bin\batteryfloat.exe' --accounts | Out-String).TrimEnd() }
+  ```
+
+  Then `cswitch` goes to the next account, `cswitch Ultra` to a named one, and `caccounts` lists them.
+- **Forget a slot:** right-click > Claude accounts > Forget a slot deletes that saved login from Battery Code. It does
+  not sign the account out of Claude Code.
 - **What a switch does:**
   1. It copies the live login back into its own slot first (refresh tokens rotate).
   2. It writes the target into the two files.
@@ -119,7 +140,8 @@ To build it yourself instead: `tools\build.cmd` (writes `bin\batteryfloat.exe`).
 - Clicks pass through the closed tab.
 - It closes 180 ms after the pointer leaves the bar.
 - It hides while a fullscreen app or presentation runs.
-- Right-click the open bar for Start with Windows, hide during fullscreen apps, Refresh, Diagnostics and Exit.
+- Right-click the open bar for Keep awake, Claude accounts (switch, save, forget), Clear the shelf, Start with Windows,
+  Hide during fullscreen apps, Refresh, Diagnostics and Exit.
 - **Bluetooth resets.** Turning Bluetooth off and on, sleep and resume, or a restart of the Bluetooth service can silently kill
   the advert listener. Battery Code rebuilds it on its own:
   - when Windows stops it;
@@ -131,7 +153,15 @@ To build it yourself instead: `tools\build.cmd` (writes `bin\batteryfloat.exe`).
   A scan taken mid-reconnect that says "not connected" does not throw readings away: a device counts as connected for 45 s
   after a scan last saw it connected.
 - Starts with Windows through `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\BatteryFloat`. The value is rewritten on every
-  start unless the menu option is unticked. Settings are in `%LOCALAPPDATA%\BatteryFloat\settings.ini`.
+  start unless the menu option is unticked.
+- **Settings** are in `%LOCALAPPDATA%\BatteryFloat\settings.ini` (plain `key=value`, written by the app):
+
+  | Key | Meaning |
+  |---|---|
+  | `autostart`, `hidefullscreen` | the two menu options (1 = on) |
+  | `restore_pending`, `lid_scheme`, `lid_ac`, `lid_dc` | Keep awake: the saved lid-close actions to put back |
+  | `account_order` | Claude accounts in auto-switch order (default `Max,Business,Ultra`) |
+  | `shelf` | one line per file on the shelf |
 - It sits on the **primary** screen.
 
 ## Where the numbers come from
