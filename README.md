@@ -12,6 +12,7 @@ battery devices and USB drives. Move the mouse away and it closes.
 ## Install
 Download `batteryfloat.exe` from the [latest release](https://github.com/roykersh/battery-code/releases/latest), put it
 in a folder of your own (for example `C:\Tools\battery-float\bin`) and run it once. It adds itself to Windows startup.
+For a desktop icon, right-click the exe > Show more options > Send to > Desktop (create shortcut): the exe carries the logo.
 There is nothing else to install: Windows 10/11 already ships .NET Framework 4.8.
 
 To build it yourself instead: `tools\build.cmd` (writes `bin\batteryfloat.exe`).
@@ -138,6 +139,10 @@ Optional, for the extra features:
     `GUI_INMOVESIZE` on the foreground thread.
   - A file drag does open it: the tab then stops being click-through, so the drop lands on the bar.
 - Clicks pass through the closed tab.
+- **Tray icon:** the Battery Code logo sits in the notification area (under ^ hidden icons, or drag it onto the taskbar),
+  so you can see it is running. Left-click it to show the bar for a moment; right-click it for the same menu as the bar.
+- **Launching it again** (for example from a desktop shortcut) does not start a second copy: the running one shows the
+  bar with "Battery Code is running".
 - It closes 180 ms after the pointer leaves the bar.
 - It hides while a fullscreen app or presentation runs.
 - Right-click the open bar for Keep awake, Claude accounts (switch, save, forget), Clear the shelf, Start with Windows,

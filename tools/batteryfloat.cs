@@ -1857,6 +1857,23 @@ namespace BatteryFloat
         public const string RunningNote = "Running claude sessions move to it on their next request.";
 
         // exit codes: 0 switched (or already there), 1 failed, 2 no such slot
+        // A second launch (for example from the desktop shortcut) asks the running copy to show itself.
+        public static void Ping()
+        {
+            IntPtr h = FindWindowW(null, "Battery Float");
+            if (h == IntPtr.Zero) return;
+            string req = "peek";
+            IntPtr buf = Marshal.StringToHGlobalUni(req);
+            try
+            {
+                var cds = new COPYDATASTRUCT();
+                cds.dwData = Tag; cds.cbData = (req.Length + 1) * 2; cds.lpData = buf;
+                IntPtr res;
+                SendMessageTimeoutW(h, 0x004A, IntPtr.Zero, ref cds, 0x0002, 5000, out res);
+            }
+            finally { Marshal.FreeHGlobal(buf); }
+        }
+
         public static int Switch(string name)
         {
             IntPtr h = FindWindowW(null, "Battery Float");
@@ -2099,6 +2116,7 @@ namespace BatteryFloat
         long hoverSince = -1, leaveSince = -1;
         bool fullscreen;
         ContextMenuStrip menu;
+        NotifyIcon tray;   // icon in the taskbar's notification area, so you can see it is running
         System.Windows.Forms.Timer anim, poll, data, scanTimer, devChange, burst, watchdog, statusTimer;
         DateTime burstUntil = DateTime.MinValue;
         bool statusWritten;
@@ -3637,6 +3655,24 @@ namespace BatteryFloat
 
         // ---------------- menu (right-click), device changes
 
+        // The notification-area icon: the Battery Code logo, the same menu as a right-click on the bar,
+        // and a left click shows the bar for a moment.
+        public void MakeTray()
+        {
+            tray = new NotifyIcon();
+            try
+            {
+                using (Stream st = typeof(Island).Assembly.GetManifestResourceStream("app.ico"))
+                    tray.Icon = new Icon(st, SystemInformation.SmallIconSize);
+            }
+            catch { try { tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); } catch { } }
+            tray.Text = "Battery Code";
+            tray.ContextMenuStrip = menu;
+            tray.MouseClick += delegate (object o, MouseEventArgs e) { if (e.Button == MouseButtons.Left) Peek(); };
+            tray.Visible = true;
+            Application.ApplicationExit += delegate { try { tray.Visible = false; tray.Dispose(); } catch { } };
+        }
+
         void BuildMenu()
         {
             menu = new ContextMenuStrip();
@@ -3711,6 +3747,13 @@ namespace BatteryFloat
                     string[] req = (Marshal.PtrToStringUni(cds.lpData) ?? "").Split('\t');
                     int code = 1;
                     string line = "bad request";
+                    if (req.Length >= 1 && req[0] == "peek")   // a second launch (desktop shortcut): show we are running
+                    {
+                        Notice("Battery Code is running");
+                        Peek();
+                        m.Result = IntPtr.Zero;
+                        return;
+                    }
                     if (req.Length == 2 && req[0] == "switch") line = Cli.DoSwitch(req[1], out code, false);
                     try { File.WriteAllText(Cli.ResultPath, line, new UTF8Encoding(false)); } catch { }
                     Notice(line);
@@ -3902,7 +3945,7 @@ namespace BatteryFloat
             bool created;
             using (var single = new Mutex(true, @"Local\BatteryFloat.Single", out created))
             {
-                if (!created) return 0;
+                if (!created) { try { Cli.Ping(); } catch { } return 0; }
                 Native.SetProcessDPIAware();
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
@@ -3912,6 +3955,7 @@ namespace BatteryFloat
                 cfg.Save();
                 try { AutoStart.Set(cfg.Autostart); } catch { }   // re-register every start (keeps the path right)
                 var island = new Island(cfg, pinned);
+                island.MakeTray();
                 island.Show();
                 Application.Run(new ApplicationContext());
                 GC.KeepAlive(island);
