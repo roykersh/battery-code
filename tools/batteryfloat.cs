@@ -2240,7 +2240,7 @@ namespace BatteryFloat
         FileSystemWatcher credWatch, confWatch;
 
         // ---- cast
-        const float CastW = 96, CastHeadH = 26, CastRowH = 40, CastWinH = 30, CastMsgH = 22, CastFullW = 92, CastAppW = 156;
+        const float CastW = 96, CastHeadH = 26, CastRowH = 40, CastWinH = 30, CastMsgH = 22, CastFullW = 88, CastAppW = 148, CastFileW = 100, CastMinW = 560;
         static readonly int OwnPid = Process.GetCurrentProcess().Id;
         bool castPanel;
         string castMode = "list";                  // "list" (the TVs) or "windows" (pick the window that goes to castPick)
@@ -2252,6 +2252,9 @@ namespace BatteryFloat
         string castState = "", castTvName = "", castFfmpeg;
         IntPtr castFg, castRawFg;                  // the last real app that had focus, and the raw foreground window last looked at
         string castFgApp = "";
+        string dragTvId;                           // while a file is dragged over the open cast panel: the TV row under it
+        readonly List<KeyValuePair<CastTv, RectangleF>> castRows = new List<KeyValuePair<CastTv, RectangleF>>();
+        bool dialogOpen;                           // a file dialog is up: the bar must not fold away under it
         bool full;                                 // --cast-demo and the self-test: the whole bar drawn offscreen with made-up data
         bool CastOn { get { return cfg == null || cfg.Cast; } }
 
@@ -2569,6 +2572,9 @@ namespace BatteryFloat
         {
             base.OnDragOver(e);
             e.Effect = e.Data != null && e.Data.GetDataPresent(DataFormats.FileDrop) ? DragDropEffects.Copy : DragDropEffects.None;
+            CastTv over = e.Effect != DragDropEffects.None ? CastRowAt(PointToClient(new Point(e.X, e.Y))) : null;
+            string id = over != null ? over.Id : null;
+            if (id != dragTvId) { dragTvId = id; Render(); }
         }
 
         protected override void OnDragLeave(EventArgs e)
@@ -2584,6 +2590,21 @@ namespace BatteryFloat
             dragOver = false;
             string[] files = null;
             try { files = e.Data.GetData(DataFormats.FileDrop) as string[]; } catch { }
+            CastTv onTv = CastRowAt(PointToClient(new Point(e.X, e.Y)));
+            dragTvId = null;
+            HandleDrop(onTv, files);
+        }
+
+        // dropped on a TV in the open Cast panel: play it there; anywhere else it goes on the Taildrop shelf as before
+        void HandleDrop(CastTv onTv, string[] files)
+        {
+            if (onTv != null && files != null && files.Length > 0)
+            {
+                if (CastFile.IsVideo(files[0]) && (full || File.Exists(files[0]))) { StartCast(onTv, CastTarget.ForFile(files[0])); return; }
+                Notice("That isn't a video the TV can play");
+                Render();
+                return;
+            }
             AddFiles(files);
         }
 
@@ -2699,7 +2720,11 @@ namespace BatteryFloat
 
         string HintText()
         {
-            if (dragOver) return "Drop to put it on the shelf";
+            if (dragOver)
+            {
+                CastTv dt = castTvs.FirstOrDefault(v => v.Id == dragTvId);
+                return dt != null ? "Drop to play it on " + dt.Name : "Drop to put it on the shelf";
+            }
             if (hoverId != null)
             {
                 Hit h = hits.FirstOrDefault(x => x.Id == hoverId);
@@ -3020,6 +3045,34 @@ namespace BatteryFloat
             Relayout(); Render();
         }
 
+        // "Play a file...": the TV pulls the file from this PC and plays it itself
+        void PlayFile(CastTv tv)
+        {
+            if (full) { StartCast(tv, CastTarget.ForFile(@"C:\Videos\Holiday in Spain.mp4")); return; }
+            string path = null;
+            dialogOpen = true;
+            try
+            {
+                using (var dlg = new OpenFileDialog())
+                {
+                    dlg.Title = "Play on " + tv.Name;
+                    dlg.Filter = "Video files|" + string.Join(";", CastFile.VideoExt.Select(e => "*" + e).ToArray()) + "|All files|*.*";
+                    dlg.CheckFileExists = true;
+                    if (dlg.ShowDialog(this) == DialogResult.OK) path = dlg.FileName;
+                }
+            }
+            catch { }
+            finally { dialogOpen = false; }
+            if (path != null) StartCast(tv, CastTarget.ForFile(path));
+        }
+
+        CastTv CastRowAt(Point client)
+        {
+            if (!castPanel || castMode != "list") return null;
+            foreach (var kv in castRows) if (kv.Value.Contains(client.X, client.Y)) return kv.Key;
+            return null;
+        }
+
         void StartCast(CastTv tv, CastTarget target)
         {
             if (castSess != null) castSess.Stop(false);
@@ -3038,7 +3091,7 @@ namespace BatteryFloat
             if (state == "casting")
             {
                 castState = "casting";
-                Notice("Casting " + (sess.Target.Screen ? "the screen" : sess.Target.Label) + " to " + sess.Tv.Name + (sess.AudioIncluded ? "" : " (no sound)"));
+                Notice(sess.Target.File != null ? msg : "Casting " + (sess.Target.Screen ? "the screen" : sess.Target.Label) + " to " + sess.Tv.Name + (sess.AudioIncluded ? "" : " (no sound)"));
             }
             else if (state == "stopped" || state == "error")
             {
@@ -3134,7 +3187,7 @@ namespace BatteryFloat
             y += CastHeadH * s;
             if (CastNeedsFfmpeg())
             {
-                DrawText(g, "Cast needs ffmpeg: winget install Gyan.FFmpeg", fDetail, cAmber, a, new RectangleF(x0, y, inner, CastMsgH * s), sfCenter);
+                DrawText(g, "Screen and app casting need ffmpeg: winget install Gyan.FFmpeg (video files don't)", fDetail, cAmber, a, new RectangleF(x0, y, inner, CastMsgH * s), sfCenter);
                 y += CastMsgH * s;
             }
             if (win)
@@ -3163,6 +3216,7 @@ namespace BatteryFloat
             else
             {
                 bool ok = castFfmpeg != null;
+                castRows.Clear();
                 string appText = castFgApp.Length > 0 ? "This app: " + castFgApp : "Choose window...";
                 for (int i = 0; i < castTvs.Count; i++)
                 {
@@ -3170,11 +3224,16 @@ namespace BatteryFloat
                     float bh = 26 * s, by = y + (CastRowH * s - bh) / 2f;
                     var appR = new RectangleF(x0 + inner - (10 + CastAppW) * s, by, CastAppW * s, bh);
                     var fullR = new RectangleF(appR.X - (8 + CastFullW) * s, by, CastFullW * s, bh);
+                    var fileR = new RectangleF(fullR.X - (8 + CastFileW) * s, by, CastFileW * s, bh);
                     if (i > 0) HLine(g, x0 + 10 * s, y, inner - 20 * s, a * 0.5f);
+                    var rowR = new RectangleF(x0 + 4 * s, y + 1 * s, inner - 8 * s, CastRowH * s - 2 * s);
+                    castRows.Add(new KeyValuePair<CastTv, RectangleF>(tv, rowR));
+                    if (dragOver && dragTvId == tv.Id) FillRound(g, rowR, A(Color.FromArgb(70, cBlue), a));
                     DrawTvIcon(g, x0 + 14 * s, y + (CastRowH * s - 14 * s) / 2f, 20 * s, 14 * s, cGlyph, a);
-                    float nw = fullR.X - (x0 + 44 * s) - 6 * s;
+                    float nw = fileR.X - (x0 + 44 * s) - 6 * s;
                     DrawText(g, tv.Name, fName, cText, a, new RectangleF(x0 + 44 * s, y + 4 * s, nw, 18 * s), near);
                     DrawText(g, tv.Model, fDetail, cDetail, a, new RectangleF(x0 + 44 * s, y + 21 * s, nw, 15 * s), near);
+                    DrawBtn(g, fileR, "Play a file...", "tv:" + tv.Id + ":file", "Play a video file from this PC on " + tv.Name + " - the TV plays it itself, no delay (or drop a file here)", true, a, delegate { PlayFile(tv); });
                     DrawBtn(g, fullR, "Full screen", "tv:" + tv.Id + ":screen", "Cast the whole screen to " + tv.Name, ok, a, delegate { CastScreen(tv); });
                     DrawBtn(g, appR, appText, "tv:" + tv.Id + ":app", castFgApp.Length > 0 ? "Cast just " + castFgApp + " to " + tv.Name : "Pick a window to cast to " + tv.Name, ok, a, delegate { CastApp(tv); });
                     y += CastRowH * s;
@@ -3234,7 +3293,7 @@ namespace BatteryFloat
             }
             // device row (only with devices), controls row, shelf row (only with files), hint line
             float inner = Math.Max(Math.Max(DevW(), CtlW()), Math.Max(ShelfW(), 380 * s));
-            if (castPanel) inner = Math.Max(inner, 500 * s);
+            if (castPanel) inner = Math.Max(inner, CastMinW * s);
             We = PadX * s * 2 + inner;
             He = PadTop * s + (items.Count > 0 ? SegH * s : 0) + CtlH * s + CastPanelH() + (shelf.Count > 0 ? ShelfH * s : 0) + HintH * s + PadBottom * s;
         }
@@ -3489,7 +3548,7 @@ namespace BatteryFloat
             }
             else
             {
-                if (Inside(c, We, He, 14 * s) || menu.Visible || picker.Visible || dragOver || now < peekUntil) leaveSince = -1;
+                if (Inside(c, We, He, 14 * s) || menu.Visible || picker.Visible || dragOver || dialogOpen || now < peekUntil) leaveSince = -1;
                 else if (leaveSince < 0) leaveSince = now;
                 else if (now - leaveSince >= 180) { SetOpen(false); return; }
                 if (prog >= 1f && !demo)
@@ -3853,6 +3912,13 @@ namespace BatteryFloat
         internal string CastMode { get { return castMode; } }
         internal bool PanelOpen { get { return castPanel; } }
         internal string NoticeText { get { return notice; } }
+        // a file dropped on the middle of a TV's row in the open panel (needs a Shot() first: the rows are laid out while drawing)
+        internal bool DropOnRow(string tvId, string path)
+        {
+            foreach (var kv in castRows)
+                if (kv.Key.Id == tvId) { CastTv hit = CastRowAt(new Point((int)(kv.Value.X + kv.Value.Width / 2), (int)(kv.Value.Y + kv.Value.Height / 2))); if (hit == null) return false; HandleDrop(hit, new[] { path }); return true; }
+            return false;
+        }
         internal string HintForTest(string hover) { hoverId = hover; string h = HintText(); hoverId = null; return h; }
         internal float BarWidth { get { return We; } }
         internal bool CastButtonShown { get { return CastOn; } }
@@ -3893,6 +3959,10 @@ namespace BatteryFloat
             isl.ClickHit("cast");
             isl.Shot();
             save("cast-2-panel.png", "Click 2: Full screen, or just the app you were in (Google Chrome here) - one button on the TV's row");
+            isl.dragOver = true; isl.dragTvId = "demo2";
+            isl.Shot();
+            save("cast-2b-drop-file.png", "Dragging a video file over a TV's row: drop it and the TV plays it itself");
+            isl.dragOver = false; isl.dragTvId = null;
             isl.SetCast(tvs, "ffmpeg.exe", "");
             isl.Shot();
             isl.ClickHit("tv:demo1:app");
@@ -3907,7 +3977,7 @@ namespace BatteryFloat
             save("cast-5-no-ffmpeg.png", "ffmpeg is the one optional requirement");
             isl.SetCast(tvs, "ffmpeg.exe", "Google Chrome");
             isl.Shot();
-            isl.ClickHit("tv:demo2:screen");
+            isl.ClickHit("tv:demo2:file");
             isl.Shot();
             save("cast-6-connecting.png", "Connecting...");
             var sw = Stopwatch.StartNew();
@@ -4645,11 +4715,13 @@ namespace BatteryFloat
         public bool Screen = true;
         public IntPtr Hwnd;
         public string Title = "", App = "";
+        public string File;                       // not a capture at all: a video file the TV plays itself
         public int Monitor;                       // ddagrab output index of the monitor holding the window
         public bool HasRect;
         public int X, Y, W, H;                    // window: its area on that monitor, physical pixels
         public int ScreenX, ScreenY, ScreenW, ScreenH;   // the same area on the whole desktop (gdigrab fallbacks)
-        public string Label { get { return Screen ? "Full screen" : (App.Length > 0 ? App : "window"); } }
+        public string Label { get { return File != null ? Path.GetFileName(File) : (Screen ? "Full screen" : (App.Length > 0 ? App : "window")); } }
+        public static CastTarget ForFile(string path) { var t = new CastTarget(); t.Screen = false; t.File = path; t.App = Path.GetFileName(path); return t; }
     }
 
     static class CastWin
@@ -5035,8 +5107,23 @@ namespace BatteryFloat
         // because gdigrab hwnd= gives black frames for Chrome / Edge / Electron and the window-capture API only emits
         // a frame when the window changes, which stalls a live stream of a still one. Cost: whatever is on top of
         // that area is what the TV shows, and a window moved after the cast started does not take the crop with it.
+        // A file the TV cannot play as it is: ffmpeg converts it (H.264 + AAC, 1080p at most) into the same live fragmented MP4, paced
+        // to real time (-re) so the TV is not flooded
+        public static List<string> BuildFileArgs(string path, FfOpts o)
+        {
+            var a = new List<string> { "-hide_banner", "-loglevel", "warning", "-nostats", "-nostdin", "-re", "-i", path, "-map", "0:v:0", "-map", "0:a:0?",
+                "-vf", "scale=w=" + o.MaxW + ":h=" + o.MaxH + ":force_original_aspect_ratio=decrease:force_divisible_by=2,format=" + (o.Encoder == "libx264" ? "yuv420p" : "nv12") };
+            if (o.Encoder == "libx264") a.AddRange(new[] { "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", "10M", "-bufsize", "20M", "-profile:v", "high" });
+            else { a.AddRange(new[] { "-c:v", o.Encoder, "-b:v", "8000k" }); }
+            a.AddRange(new[] { "-force_key_frames", "expr:gte(t,n_forced*2)", "-sc_threshold", "0" });
+            a.AddRange(new[] { "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000" });
+            a.AddRange(new[] { "-flush_packets", "1", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1" });
+            return a;
+        }
+
         public static List<string> BuildArgs(CastTarget t, string capture, FfOpts o)
         {
+            if (capture == "file") return BuildFileArgs(t.File, o);
             var a = new List<string> { "-hide_banner", "-loglevel", "warning", "-nostats" };
             bool pipeAudio = o.AudioRate > 0 && o.TestAudio == null;
             if (!pipeAudio) a.Add("-nostdin");
@@ -5099,12 +5186,77 @@ namespace BatteryFloat
         public static List<string> Variants(CastTarget t, bool test)
         {
             if (test) return new List<string> { "test" };
+            if (t.File != null) return new List<string> { "file" };
             if (t.Screen) return new List<string> { "ddagrab", "gdigrab-screen" };
             var v = new List<string>();
             if (t.HasRect) { v.Add("ddagrab"); v.Add("gdigrab-region"); }
             v.Add("gdigrab");
             if (t.Title.Length > 0) v.Add("gdigrab-title");
             return v;
+        }
+    }
+
+    // Which files the TV can take as they are. A Cast receiver plays MP4 / WebM / MKV with H.264 (8 bit), VP8 or VP9 video and
+    // AAC / MP3 / Opus / Vorbis / FLAC audio by itself, pulling the file from this PC: no encoding, no delay, full quality.
+    // Anything else goes through ffmpeg (CastFfmpeg.BuildFileArgs) when it is installed.
+    static class CastFile
+    {
+        public static readonly string[] VideoExt = { ".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".wmv", ".flv", ".ts", ".m2ts", ".mts", ".mpg", ".mpeg", ".3gp", ".ogv" };
+        static readonly string[] DirectContainers = { ".mp4", ".m4v", ".mov", ".mkv", ".webm" };
+
+        public static bool IsVideo(string path)
+        {
+            string e = Path.GetExtension(path ?? "").ToLowerInvariant();
+            return VideoExt.Contains(e);
+        }
+
+        public static string ContentType(string ext)
+        {
+            if (ext == ".webm") return "video/webm";
+            if (ext == ".mkv") return "video/x-matroska";
+            return "video/mp4";
+        }
+
+        public static string Ffprobe(string ffmpeg)
+        {
+            if (ffmpeg == null) return null;
+            string p = Path.Combine(Path.GetDirectoryName(ffmpeg), "ffprobe.exe");
+            return File.Exists(p) ? p : null;
+        }
+
+        // "h264/aac", "hevc/ac3", "" when it cannot be told
+        public static string Codecs(string path, string ffmpeg)
+        {
+            string fp = Ffprobe(ffmpeg);
+            if (fp == null) return "";
+            try
+            {
+                string o = CastFfmpeg.RunCapture(fp, "-v error -show_entries stream=codec_name,codec_type,pix_fmt -of csv=p=0 " + CastFfmpeg.Quote(path), 20000);
+                string v = "", a = "";
+                foreach (string line in o.Split('\n'))
+                {
+                    string[] f = line.Trim().Split(',');
+                    if (f.Length < 2) continue;
+                    if (f[1] == "video" && v.Length == 0) v = f[0] + (f.Length > 2 && f[2].Contains("10") ? "-10bit" : "");
+                    else if (f[1] == "audio" && a.Length == 0) a = f[0];
+                }
+                return v.Length == 0 ? "" : v + "/" + (a.Length == 0 ? "none" : a);
+            }
+            catch { return ""; }
+        }
+
+        public static bool DirectOk(string path, string ffmpeg, out string why)
+        {
+            string ext = Path.GetExtension(path).ToLowerInvariant();
+            why = ext + " file";
+            if (!DirectContainers.Contains(ext)) return false;
+            string c = Codecs(path, ffmpeg);
+            if (c.Length == 0) return true;   // cannot tell (no ffprobe): let the TV try; a refusal falls back to converting
+            why = c;
+            string[] f = c.Split('/');
+            bool vOk = f[0] == "h264" || f[0] == "vp8" || f[0] == "vp9";
+            bool aOk = f[1] == "none" || f[1] == "aac" || f[1] == "mp3" || f[1] == "opus" || f[1] == "vorbis" || f[1] == "flac";
+            return vOk && aOk;
         }
     }
 
@@ -5286,6 +5438,7 @@ namespace BatteryFloat
     sealed class CastHttp
     {
         public int Port;
+        public string FilePath, FileType, FileUrlPath;   // set: a video file is served (with Range) at FileUrlPath instead of the live stream
         public readonly List<string> Log = new List<string>();   // "ip METHOD path status": for the tests and the diagnostics
         System.Net.Sockets.TcpListener lis;
         StreamHub hub;
@@ -5305,7 +5458,7 @@ namespace BatteryFloat
         }
 
         public void SetHub(StreamHub h) { hub = h; }
-        public int Gets { get { lock (Log) return Log.Count(l => l.Contains(" GET ") && l.EndsWith(" 200")); } }
+        public int Gets { get { lock (Log) return Log.Count(l => l.Contains(" GET ") && (l.EndsWith(" 200") || l.EndsWith(" 206"))); } }
 
         void AcceptLoop()
         {
@@ -5319,7 +5472,11 @@ namespace BatteryFloat
             }
         }
 
-        void Note(string ip, string method, string path, int status) { lock (Log) Log.Add(ip + " " + method + " " + path + " " + status); }
+        public DateTime FirstGet = DateTime.MaxValue;   // when the TV first pulled something: content time 0 of a live stream is about here
+        void Note(string ip, string method, string path, int status)
+        {
+            lock (Log) { Log.Add(ip + " " + method + " " + path + " " + status); if (method == "GET" && (status == 200 || status == 206) && FirstGet == DateTime.MaxValue) FirstGet = DateTime.Now; }
+        }
 
         static void Write(Stream s, string text) { byte[] b = Encoding.ASCII.GetBytes(text); s.Write(b, 0, b.Length); }
 
@@ -5346,6 +5503,8 @@ namespace BatteryFloat
                 Write(s, "HTTP/1.0 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, HEAD, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\nConnection: close\r\n\r\n");
                 return;
             }
+            string fp = FilePath;
+            if (fp != null && (method == "GET" || method == "HEAD") && path.Split('?')[0] == FileUrlPath) { ServeFile(s, ip, method, path, req.ToString(), fp); return; }
             if ((method != "GET" && method != "HEAD") || path.Split('?')[0] != CastSession.StreamPath) { Note(ip, method, path, 404); Write(s, "HTTP/1.0 404 Not Found\r\nConnection: close\r\n\r\n"); return; }
             if (method == "HEAD") { Note(ip, method, path, 200); Write(s, Headers); return; }
             StreamHub h = hub;
@@ -5366,6 +5525,42 @@ namespace BatteryFloat
                 }
             }
             finally { h.RemoveClient(cl); }
+        }
+
+        // a plain file the way a media player wants it: Content-Length, Accept-Ranges, 206 for every Range the TV asks for (it seeks and
+        // re-reads a lot), nothing buffered in memory
+        void ServeFile(Stream s, string ip, string method, string path, string request, string file)
+        {
+            FileStream fs;
+            try { fs = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); }
+            catch { Note(ip, method, path, 404); Write(s, "HTTP/1.0 404 Not Found\r\nConnection: close\r\n\r\n"); return; }
+            using (fs)
+            {
+                long len = fs.Length, start = 0, end = len - 1;
+                bool ranged = false;
+                Match m = Regex.Match(request, @"(?im)^range:\s*bytes=(\d*)-(\d*)");
+                if (m.Success && (m.Groups[1].Value.Length > 0 || m.Groups[2].Value.Length > 0))
+                {
+                    ranged = true;
+                    if (m.Groups[1].Value.Length > 0) { start = long.Parse(m.Groups[1].Value); if (m.Groups[2].Value.Length > 0) end = Math.Min(end, long.Parse(m.Groups[2].Value)); }
+                    else { start = Math.Max(0, len - long.Parse(m.Groups[2].Value)); }   // bytes=-N: the last N
+                    if (start >= len || start > end) { Note(ip, method, path, 416); Write(s, "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */" + len + "\r\nConnection: close\r\n\r\n"); return; }
+                }
+                long count = end - start + 1;
+                Note(ip, method, path, ranged ? 206 : 200);
+                Write(s, (ranged ? "HTTP/1.1 206 Partial Content\r\n" : "HTTP/1.1 200 OK\r\n") + "Content-Type: " + (FileType ?? "video/mp4") + "\r\nContent-Length: " + count + "\r\nAccept-Ranges: bytes\r\n"
+                    + (ranged ? "Content-Range: bytes " + start + "-" + end + "/" + len + "\r\n" : "") + "Access-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n");
+                if (method == "HEAD") return;
+                fs.Seek(start, SeekOrigin.Begin);
+                var buf = new byte[128 * 1024];
+                while (count > 0 && !stopping)
+                {
+                    int n = fs.Read(buf, 0, (int)Math.Min(buf.Length, count));
+                    if (n <= 0) break;
+                    s.Write(buf, 0, n);
+                    count -= n;
+                }
+            }
         }
 
         public void Stop()
@@ -5628,6 +5823,7 @@ namespace BatteryFloat
         public int LostLimitSeconds = 20;
         public int FetchWaitMs = 15000;                   // how long the TV may take to start pulling the stream once it says PLAYING
         public bool InJob;                                // ffmpeg is in the kill-on-close Job Object
+        public Action<string> Trace;                      // --cast-test: every media status the TV sends, one line each
 
         LoopbackAudio audio;
         CastLink link;
@@ -5674,6 +5870,7 @@ namespace BatteryFloat
             {
                 Set("connecting", "Connecting to " + Tv.Name + "...");
                 if (Demo) { DemoRun(); return; }
+                if (Target.File != null) { RunFile(); return; }
                 string ff = Ffmpeg ?? CastFfmpeg.Find();
                 if (ff == null) throw new CastError("Cast needs ffmpeg: winget install Gyan.FFmpeg");
                 string enc = TestVideo != null ? "libx264" : CastFfmpeg.PickEncoder(ff);
@@ -5730,10 +5927,95 @@ namespace BatteryFloat
             }
         }
 
+        // ---- a video file: the TV pulls it from this PC and plays it itself (no capture, no encoding, no delay, seekable with its remote).
+        // Formats a Cast receiver cannot play go through ffmpeg as a live stream instead; so does a file the TV turns down.
+        public string FileMode = "";                      // "direct" | "convert" once decided
+        public string FileWhy = "";
+        public bool ForceConvert;                         // the tests
+
+        void RunFile()
+        {
+            string file = Target.File;
+            if (!File.Exists(file)) throw new CastError("The file isn't there any more: " + Path.GetFileName(file));
+            string ff = Ffmpeg ?? CastFfmpeg.Find();
+            string ext = Path.GetExtension(file).ToLowerInvariant();
+            string why = "forced";
+            bool direct = false;
+            if (!ForceConvert) direct = CastFile.DirectOk(file, ff, out why);
+            FileWhy = why;
+            if (!direct && ff == null)
+                throw new CastError("The TV can't play " + ext + " files (" + why + ") as they are, and converting them needs ffmpeg: winget install Gyan.FFmpeg");
+            Check();
+            string ip = CastNet.LanIpFor(Tv.Host);
+            Hub = new StreamHub();
+            Http = CastHttp.Start(Hub, IPAddress.Parse(ip), Tv.Host);
+            Check();
+            link = new CastLink();
+            link.OnMessage = HandleMsg;
+            link.OnClosed = LinkClosed;
+            link.Connect(Tv.Host, Port > 0 ? Port : Tv.Port, 8000);
+            Check();
+            link.Send("receiver-0", CastLink.NsConn, "{\"type\":\"CONNECT\"}");
+            link.Send("receiver-0", CastLink.NsRecv, "{\"type\":\"LAUNCH\",\"appId\":\"" + AppId + "\",\"requestId\":" + link.NextId() + "}");
+            if (!WaitFor(launched, 25000)) throw new CastError(failText ?? "The TV didn't start its player.");
+            Check();
+            link.Send(transportId, CastLink.NsConn, "{\"type\":\"CONNECT\"}");
+            played = true;
+            if (direct)
+            {
+                FileMode = "direct";
+                Http.FilePath = file; Http.FileType = CastFile.ContentType(ext); Http.FileUrlPath = "/file" + ext;
+                Url = "http://" + ip + ":" + Http.Port + Http.FileUrlPath;
+                mediaOk.Reset(); failText = null; loadSent = true;
+                // a TV whose player has only just started sometimes ignores the first LOAD without a word (seen on a cold start): ask again once
+                bool ok = false;
+                for (int attempt = 0; attempt < 2 && !ok && failText == null; attempt++)
+                {
+                    string lj = LoadJson(false, Http.FileType);
+                    if (Trace != null) Trace("SENT " + lj);
+                    link.Send(transportId, CastLink.NsMedia, lj);
+                    ok = WaitFor(mediaOk, attempt == 0 ? 8000 : 15000);
+                }
+                if (ok)
+                {
+                    // PLAYING can still turn into a refusal a moment later (a codec it cannot decode): give it a beat before saying "casting"
+                    var fw = Stopwatch.StartNew();
+                    while (Http.Gets == 0 && fw.ElapsedMilliseconds < FetchWaitMs) { Check(); stopping.WaitOne(100); }
+                    if (Http.Gets == 0) throw new CastError("The TV couldn't reach this PC." + FirewallHint());
+                    stopping.WaitOne(1500);
+                    Check();
+                    if (failText == null) { Set("casting", "Playing " + Target.Label + " on " + Tv.Name); Watch(); return; }
+                }
+                // the TV turned the file down
+                Check();
+                if (ff == null) throw new CastError(failText ?? ("The TV can't play this file (" + why + "); converting needs ffmpeg: winget install Gyan.FFmpeg"));
+                Http.FilePath = null;
+                mediaPlayed = false; failText = null; mediaOk.Reset();
+            }
+            // convert: ffmpeg paces the file in real time into the live stream; the TV sees a live feed, so it cannot seek, but there is no delay to speak of
+            FileMode = "convert";
+            string enc = TestVideo != null || ForceConvert && Ffmpeg != null ? "libx264" : CastFfmpeg.PickEncoder(ff);
+            var opts = new FfOpts();
+            opts.Encoder = enc;
+            StartCapture(ff, opts);
+            Check();
+            Url = "http://" + ip + ":" + Http.Port + StreamPath;
+            int before = Http.Gets;
+            mediaOk.Reset(); failText = null; loadSent = true;
+            link.Send(transportId, CastLink.NsMedia, LoadJson(true, "video/mp4"));
+            if (!WaitFor(mediaOk, 25000)) throw new CastError(failText ?? ("The TV didn't start the stream." + FirewallHint()));
+            var fw2 = Stopwatch.StartNew();
+            while (Http.Gets <= before && fw2.ElapsedMilliseconds < FetchWaitMs) { Check(); stopping.WaitOne(100); }
+            if (Http.Gets <= before) throw new CastError("The TV couldn't reach this PC." + FirewallHint());
+            Check();
+            Set("casting", "Playing " + Target.Label + " on " + Tv.Name + " (converted)");
+            Watch();
+        }
+
         void DemoRun()
         {
             if (stopping.WaitOne(900)) return;
-            Set("casting", "Casting to " + Tv.Name);
+            Set("casting", Target.File != null ? "Playing " + Target.Label + " on " + Tv.Name : "Casting to " + Tv.Name);
             stopping.WaitOne();
         }
 
@@ -5756,10 +6038,12 @@ namespace BatteryFloat
             return Http != null && Http.Gets == 0 ? " If Windows asked about the firewall, allow Battery Code on private networks, then cast again." : "";
         }
 
-        string LoadJson()
+        string LoadJson() { return LoadJson(true, "video/mp4"); }
+
+        string LoadJson(bool live, string contentType)
         {
             return "{\"type\":\"LOAD\",\"requestId\":" + link.NextId() + ",\"sessionId\":\"" + Esc(sessionId) + "\",\"autoplay\":true,\"currentTime\":0,"
-                + "\"media\":{\"contentId\":\"" + Esc(Url) + "\",\"streamType\":\"LIVE\",\"contentType\":\"video/mp4\","
+                + "\"media\":{\"contentId\":\"" + Esc(Url) + "\",\"streamType\":\"" + (live ? "LIVE" : "BUFFERED") + "\",\"contentType\":\"" + contentType + "\","
                 + "\"metadata\":{\"metadataType\":0,\"title\":\"" + Esc("Battery Code: " + Target.Label) + "\"}}}";
         }
 
@@ -5834,7 +6118,7 @@ namespace BatteryFloat
                 Http.SetHub(Hub);
                 if (pipe && audio != null) { audio = new LoopbackAudio(); if (!audio.Probe()) { audio = null; opts.AudioRate = 0; } }
             }
-            throw new CastError("Couldn't capture the " + (Target.Screen ? "screen" : "window") + "." + (last.Length > 0 ? " " + last : " ffmpeg produced no video."));
+            throw new CastError(Target.File != null ? "Couldn't convert the file." + (last.Length > 0 ? " " + last : "") : "Couldn't capture the " + (Target.Screen ? "screen" : "window") + "." + (last.Length > 0 ? " " + last : " ffmpeg produced no video."));
         }
 
         void KillProc()
@@ -5896,6 +6180,8 @@ namespace BatteryFloat
             }
             else if (m.Ns == CastLink.NsMedia)
             {
+                Action<string> tr = Trace;
+                if (tr != null) try { tr(m.Json.Length > 600 ? m.Json.Substring(0, 600) : m.Json); } catch { }
                 if (type == "LOAD_FAILED" || type == "INVALID_REQUEST" || type == "LOAD_CANCELLED")
                 {
                     if (State == "casting") End("The TV stopped the stream.");
@@ -5932,8 +6218,9 @@ namespace BatteryFloat
                 Process p = Proc;
                 if (p != null && p.HasExited)
                 {
+                    if (Target.File != null && Hub != null && p.ExitCode == 0) { stopping.WaitOne(4000); End("The file finished."); return; }   // let the TV drain the last fragments
                     string tail = ErrorTail;
-                    Fail((Target.Screen ? "Screen capture stopped." : "The captured window closed.") + (tail.Length > 0 ? " (" + tail + ")" : ""));
+                    Fail((Target.File != null ? "Converting the file failed." : Target.Screen ? "Screen capture stopped." : "The captured window closed.") + (tail.Length > 0 ? " (" + tail + ")" : ""));
                     return;
                 }
             }
@@ -5991,6 +6278,69 @@ namespace BatteryFloat
                 bye.Join(1500);
             }
             if (l != null) try { l.Close(); } catch { }
+        }
+    }
+
+    // batteryfloat.exe --cast-test <result.txt> <TV name part> <seconds> file <video file>   |   ... live
+    // A short cast of NEUTRAL content to one TV, for trying the pipeline on real hardware without touching the screen: the video file,
+    // or a generated test pattern (ffmpeg lavfi) through the live path. Logs the TV's media status and stops after <seconds>. Never
+    // casts the screen or a window, and refuses anything that looks like a speaker.
+    static class CastTest
+    {
+        public static int Run(string[] args)
+        {
+            var log = new StringBuilder();
+            Action<string> L = delegate (string s) { lock (log) log.AppendLine(DateTime.Now.ToString("HH:mm:ss.fff") + "  " + s); };
+            int rc = 1;
+            try
+            {
+                string name = args[2].ToLowerInvariant();
+                int secs = Math.Max(3, Math.Min(60, int.Parse(args[3])));
+                bool live = args[4] == "live";
+                string file = live ? null : (args.Length > 5 ? args[5] : null);
+                if (!live && (file == null || !File.Exists(file))) { L("no such file"); return 2; }
+                if (name.Contains("speaker")) { L("refusing a speaker"); return 2; }
+                var sc = new CastScanner();
+                sc.Start(8000);
+                var sw = Stopwatch.StartNew();
+                while (sc.Scanning && sw.ElapsedMilliseconds < 12000) Thread.Sleep(100);
+                CastTv tv = sc.Shown().FirstOrDefault(x => x.Name.ToLowerInvariant().Contains(name));
+                if (tv == null) { L("TV not found among: " + string.Join(", ", sc.Shown().Select(x => x.Name).ToArray())); return 2; }
+                L("TV " + tv.Name + " " + tv.Model + " " + tv.Host);
+                CastSession s = new CastSession(tv, live ? CastWin.ForScreen() : CastTarget.ForFile(file)), s2 = null;
+                s2 = s;
+                if (live) s.TestVideo = "testsrc=size=1280x720:rate=30";
+                s.OnState = delegate (CastSession x, string st, string m) { L("STATE " + st + "  " + m); };
+                s.Trace = delegate (string j)
+                {
+                    L("MEDIA " + (j.Length > 260 ? j.Substring(0, 260) + "..." : j));
+                    Match cm = Regex.Match(j, "\"playerState\":\"PLAYING\",\"currentTime\":([0-9.]+)");
+                    if (!cm.Success) cm = Regex.Match(j, "\"currentTime\":([0-9.]+),\"[a-zA-Z]*\":.*\"playerState\":\"PLAYING\"");
+                    if (cm.Success && s2 != null && s2.Http != null && s2.Http.FirstGet != DateTime.MaxValue && live)
+                        L("LAGSAMPLE  since first pull " + (DateTime.Now - s2.Http.FirstGet).TotalSeconds.ToString("0.00") + " s, TV at " + cm.Groups[1].Value + " s");
+                };
+                s.Start();
+                var t0 = Stopwatch.StartNew();
+                while (s.State != "casting" && s.State != "error" && s.State != "stopped" && t0.ElapsedMilliseconds < 40000) Thread.Sleep(100);
+                L("reached " + s.State + " after " + t0.ElapsedMilliseconds + " ms  mode=" + s.FileMode + " why=" + s.FileWhy + " variant=" + s.Variant);
+                if (s.State == "casting")
+                {
+                    var play = Stopwatch.StartNew();
+                    while (play.ElapsedMilliseconds < secs * 1000L && s.State == "casting")
+                    {
+                        Thread.Sleep(2000);
+                        L("tick  state=" + s.State + (s.Hub != null ? "  hubFragments=" + s.Hub.Fragments : "") + (s.Http != null ? "  gets=" + s.Http.Gets : ""));
+                    }
+                    rc = 0;
+                }
+                if (s.Http != null) lock (s.Http.Log) foreach (string h in s.Http.Log.Take(25)) L("HTTP " + h);
+                s.Stop(true);
+                L("stopped: state=" + s.State + " " + s.Message);
+                L("ffmpeg processes left: " + Process.GetProcessesByName("ffmpeg").Length);
+            }
+            catch (Exception ex) { L("EXCEPTION " + ex); }
+            File.WriteAllText(args[1], log.ToString(), new UTF8Encoding(true));
+            return rc;
         }
     }
 
@@ -6082,6 +6432,7 @@ namespace BatteryFloat
                 return Dump.Run(args.Length >= 2 ? args[1] : Path.Combine(Path.GetTempPath(), "batteryfloat-dump.txt"));
             if (args.Length >= 2 && args[0] == "--demo") return Island.Demo(args[1]);
             if (args.Length >= 2 && args[0] == "--discover") return CastScanner.Discover(args[1]);
+            if (args.Length >= 5 && args[0] == "--cast-test") return CastTest.Run(args);
             if (args.Length >= 2 && args[0] == "--cast-demo") return Island.CastDemo(args[1]);
             if (args.Length >= 2 && args[0] == "--check-login") { File.WriteAllText(args[1], Accounts.Check()); return 0; }
             if (args.Length >= 1 && (args[0] == "--switch" || args[0] == "--accounts" || args[0] == "--guard" || args[0] == "--test-guard"))

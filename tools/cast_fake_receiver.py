@@ -11,18 +11,24 @@ It never touches a real TV and a real TV never talks to it. It:
   - --leave-after: that many seconds after LOAD it reports that another app took over (the "TV left" case);
   - --close-after: that many seconds after LOAD it drops the connection (the "TV unplugged" case).
   - --no-fetch: says PLAYING but never fetches the URL (a firewall between the TV and the PC).
+  - a BUFFERED LOAD (a video file) is fetched like a media player does: HEAD-less, Range requests (the start, the end, a middle slice,
+    then the whole file); prints RANGE <status> <Content-Range> <bytes> per request and FILE <sha256> <bytes> for the whole file;
+  - --reject-buffered: answers a BUFFERED LOAD with LOAD_FAILED (a TV that cannot decode the file);
+  - --finish-after: that many seconds after a BUFFERED LOAD it reports IDLE / FINISHED (the file played to its end).
 It prints one line per event on stdout: READY <port>, MSG <ns> <type>, PB ok|BAD, LOAD <url>, FETCH <bytes>, PROBE <codecs w x h>, STOP.
 """
 import argparse
 import json
 import os
 import socket
+import hashlib
 import ssl
 import struct
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 
 APP_ID = "CC1AD845"
@@ -156,16 +162,50 @@ class Conn:
             return
         if ns.endswith("media") and typ == "LOAD":
             media = p.get("media", {})
+            buffered = media.get("streamType") == "BUFFERED"
+            if buffered and self.args.reject_buffered:
+                say("LOAD", media.get("contentId"), media.get("streamType"), media.get("contentType"), "REJECTED")
+                self.send(dst, src, ns, {"type": "LOAD_FAILED", "requestId": rid, "detailedErrorCode": 104})
+                return
             say("LOAD", media.get("contentId"), media.get("streamType"), media.get("contentType"), "session=" + str(p.get("sessionId")),
                 "dst=" + dst, "autoplay=" + str(p.get("autoplay")))
             self.send(dst, src, ns, {"type": "MEDIA_STATUS", "requestId": rid, "status": [
                 {"mediaSessionId": 1, "playerState": "PLAYING", "currentTime": 0, "media": media}]})
-            if not self.args.no_fetch:
+            if buffered:
+                threading.Thread(target=self.fetch_file, args=(media.get("contentId"),), daemon=True).start()
+                if self.args.finish_after:
+                    threading.Timer(self.args.finish_after, self.finish, args=(dst, src, ns, media)).start()
+            elif not self.args.no_fetch:
                 threading.Thread(target=self.fetch, args=(media.get("contentId"),), daemon=True).start()
             if self.args.leave_after:
                 threading.Timer(self.args.leave_after, self.leave).start()
             if self.args.close_after:
                 threading.Timer(self.args.close_after, self.drop).start()
+
+    def finish(self, dst, src, ns, media):
+        self.send(dst, src, ns, {"type": "MEDIA_STATUS", "requestId": 0, "status": [
+            {"mediaSessionId": 1, "playerState": "IDLE", "idleReason": "FINISHED", "currentTime": 1, "media": media}]})
+
+    def fetch_file(self, url):
+        def get(rng):
+            req = urllib.request.Request(url, headers={"Range": rng} if rng else {})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = r.read()
+                say("RANGE", r.status, r.headers.get("Content-Range"), len(data), r.headers.get("Accept-Ranges"), r.headers.get("Content-Type"))
+                return data
+        try:
+            head = get("bytes=0-99")
+            tail = get("bytes=-50")
+            mid = get("bytes=100-199")
+            whole = get(None)
+            say("FILE", hashlib.sha256(whole).hexdigest(), len(whole), "tail-ok" if whole[-50:] == tail else "tail-BAD",
+                "mid-ok" if whole[100:200] == mid else "mid-BAD", "head-ok" if whole[:100] == head else "head-BAD")
+            try:
+                get("bytes=999999999-")
+            except urllib.error.HTTPError as e:
+                say("RANGE", e.code, e.headers.get("Content-Range"), 0)
+        except Exception as e:
+            say("FETCH-ERROR", type(e).__name__, e)
 
     def leave(self):
         self.app = False
@@ -214,6 +254,8 @@ def main():
     ap.add_argument("--close-after", type=float, default=0)
     ap.add_argument("--ffprobe", default="ffprobe")
     ap.add_argument("--max-conns", type=int, default=1)
+    ap.add_argument("--reject-buffered", action="store_true", help="answer a BUFFERED LOAD (a file) with LOAD_FAILED")
+    ap.add_argument("--finish-after", type=float, default=0, help="seconds after a BUFFERED LOAD to report IDLE/FINISHED")
     ap.add_argument("--no-fetch", action="store_true", help="answer PLAYING but never pull the stream (a firewall in the way)")
     args = ap.parse_args()
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)

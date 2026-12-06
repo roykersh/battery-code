@@ -354,11 +354,47 @@ namespace BatteryFloat
             Http(locked.Port, "GET /cast.mp4 HTTP/1.1\r\nHost: x\r\n\r\n", 4096, out st);
             Ok("http: anyone but the TV's address gets 403", st.Contains("403"), st);
             locked.Stop();
+            // a video file: Content-Length, Accept-Ranges, 206 with the right Content-Range for every kind of Range
+            string tf = Path.Combine(Path.GetTempPath(), "bf-file-" + Guid.NewGuid().ToString("N").Substring(0, 8) + ".mp4");
+            var data = new byte[10000];
+            for (int k = 0; k < data.Length; k++) data[k] = (byte)(k * 7 + k / 251);
+            File.WriteAllBytes(tf, data);
+            try
+            {
+                CastHttp fsrv = CastHttp.Start(new StreamHub(), IPAddress.Loopback, "127.0.0.1");
+                fsrv.FilePath = tf; fsrv.FileType = "video/mp4"; fsrv.FileUrlPath = "/file.mp4";
+                string all = Http(fsrv.Port, "GET /file.mp4 HTTP/1.1\r\nHost: x\r\n\r\n", 20000, out st);
+                Ok("file: a plain GET is 200 with Content-Length, Accept-Ranges and the whole file", st.Contains("200") && all.Contains("Content-Length: 10000") && all.Contains("Accept-Ranges: bytes") && all.Length == all.IndexOf("\r\n\r\n") + 4 + 10000, st + " " + all.Length);
+                string r1 = Http(fsrv.Port, "GET /file.mp4 HTTP/1.1\r\nHost: x\r\nRange: bytes=100-199\r\n\r\n", 20000, out st);
+                Ok("file: bytes=100-199 is 206 with Content-Range 100-199/10000 and exactly those bytes", st.Contains("206") && r1.Contains("Content-Range: bytes 100-199/10000") && r1.Contains("Content-Length: 100") && Latin(r1) == Latin(data, 100, 100));
+                string r2 = Http(fsrv.Port, "GET /file.mp4 HTTP/1.1\r\nHost: x\r\nRange: bytes=9990-\r\n\r\n", 20000, out st);
+                Ok("file: an open-ended range runs to the end", st.Contains("206") && r2.Contains("Content-Range: bytes 9990-9999/10000") && Latin(r2) == Latin(data, 9990, 10));
+                string r3 = Http(fsrv.Port, "GET /file.mp4 HTTP/1.1\r\nHost: x\r\nRange: bytes=-50\r\n\r\n", 20000, out st);
+                Ok("file: a suffix range is the last N bytes", st.Contains("206") && r3.Contains("Content-Range: bytes 9950-9999/10000") && Latin(r3) == Latin(data, 9950, 50));
+                Http(fsrv.Port, "GET /file.mp4 HTTP/1.1\r\nHost: x\r\nRange: bytes=20000-\r\n\r\n", 4096, out st);
+                Ok("file: a range past the end is 416", st.Contains("416"), st);
+                string h = Http(fsrv.Port, "HEAD /file.mp4 HTTP/1.1\r\nHost: x\r\n\r\n", 4096, out st);
+                Ok("file: HEAD gives the headers and no body", st.Contains("200") && h.Contains("Content-Length: 10000") && h.EndsWith("\r\n\r\n"));
+                Ok("file: Gets counts 200 and 206 answers (the TV pulling the file is what proves it can reach this PC)", fsrv.Gets == 4, fsrv.Gets.ToString());
+                fsrv.Stop();
+                CastHttp other = CastHttp.Start(new StreamHub(), IPAddress.Loopback, "203.0.113.9");
+                other.FilePath = tf; other.FileType = "video/mp4"; other.FileUrlPath = "/file.mp4";
+                Http(other.Port, "GET /file.mp4 HTTP/1.1\r\nHost: x\r\n\r\n", 4096, out st);
+                Ok("file: anyone but the TV's address gets 403 for the file too", st.Contains("403"), st);
+                other.Stop();
+            }
+            finally { try { File.Delete(tf); } catch { } }
+            Ok("file: IsVideo knows the video extensions", CastFile.IsVideo(@"C:\x\y.MP4") && CastFile.IsVideo("x.mkv") && CastFile.IsVideo("x.avi") && !CastFile.IsVideo("x.txt") && !CastFile.IsVideo("x"));
+            Ok("file: content types", CastFile.ContentType(".webm") == "video/webm" && CastFile.ContentType(".mkv") == "video/x-matroska" && CastFile.ContentType(".mp4") == "video/mp4");
+            Ok("file: the target's label is the file name", CastTarget.ForFile(@"C:\Videos\My Film.mkv").Label == "My Film.mkv");
             bool refused = false;
             try { new CastLink().Connect("192.0.2.77", 8009, 500); } catch (CastError) { refused = true; }
             Ok("guard: the tests refuse to connect to a non-loopback host", refused);
             Ok("route: LAN address picked for a loopback host", CastNet.LanIpFor("127.0.0.1") == "127.0.0.1");
         }
+
+        static string Latin(string http) { int i = http.IndexOf("\r\n\r\n"); return i < 0 ? "" : http.Substring(i + 4); }
+        static string Latin(byte[] d, int off, int n) { return Encoding.ASCII.GetString(d, off, n); }
 
         static bool PortClosed(int port)
         {
@@ -539,6 +575,65 @@ namespace BatteryFloat
             Ok("session: a hard-killed widget leaves no ffmpeg behind (Job Object)", File.Exists(marker) && during > before && WaitGone(before, 5000), "marker " + File.Exists(marker) + " during " + during + " before " + before);
             f.Kill();
 
+            // 6. video files: the TV pulls the file itself (BUFFERED, Range), or ffmpeg converts what a TV cannot play
+            string mdir = Path.Combine(Path.GetTempPath(), "bf-media-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(mdir);
+            string mp4 = Path.Combine(mdir, "clip.mp4"), avi = Path.Combine(mdir, "old clip.avi");
+            bool made = MakeMedia(ffmpeg, "-f lavfi -i testsrc2=size=320x180:rate=25 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 6 -c:v libx264 -pix_fmt yuv420p -c:a aac -shortest \"" + mp4 + "\"")
+                && MakeMedia(ffmpeg, "-f lavfi -i testsrc2=size=320x180:rate=25 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 4 -c:v mpeg4 -c:a pcm_s16le -shortest \"" + avi + "\"");
+            Ok("files: test media made with ffmpeg", made);
+            if (made)
+            {
+                Ok("files: ffprobe reads the codecs (h264/aac for the mp4, mpeg4 for the avi)", CastFile.Codecs(mp4, ffmpeg) == "h264/aac" && CastFile.Codecs(avi, ffmpeg).StartsWith("mpeg4/"), CastFile.Codecs(mp4, ffmpeg) + " " + CastFile.Codecs(avi, ffmpeg));
+                string why;
+                Ok("files: an H.264/AAC mp4 plays as it is, an avi has to be converted", CastFile.DirectOk(mp4, ffmpeg, out why) && !CastFile.DirectOk(avi, ffmpeg, out why), why);
+                string sha = Sha(mp4);
+                long size = new FileInfo(mp4).Length;
+
+                // 6a. direct: no ffmpeg, no capture, the TV reads the file with Range requests
+                f = StartFake(certDir, py, ffprobe, "--finish-after 5");
+                s = NewFileSession(f, mp4, ffmpeg);
+                s.Start();
+                Ok("files: a direct file reaches 'casting'", WaitState(s, "casting", 25000), s.State + " " + s.Message);
+                string fl = f.Find("LOAD http");
+                Ok("files: LOAD is BUFFERED video/mp4 at /file.mp4 (not a live stream)", fl != null && fl.Contains("BUFFERED video/mp4") && fl.Contains("/file.mp4") && !fl.Contains("/cast.mp4"), fl);
+                Ok("files: the TV got 206 with Content-Range for its Range requests", f.WaitFor("FILE ", 15000) && f.Has("RANGE 206 bytes 0-99/" + size) && f.Has("RANGE 206 bytes " + (size - 50) + "-" + (size - 1) + "/" + size) && f.Has("RANGE 416"), string.Join(" | ", f.Lines.Where(x => x.StartsWith("RANGE")).ToArray()));
+                Ok("files: the file arrives byte for byte (sha256), and the Range slices match it", f.Find("FILE ") != null && f.Find("FILE ").Contains(sha) && f.Find("FILE ").Contains("tail-ok mid-ok head-ok"), f.Find("FILE "));
+                Ok("files: playing a direct file starts no ffmpeg and says so", Ffmpegs() == before && s.FileMode == "direct" && s.Message.Contains("Playing clip.mp4"), s.FileMode + " " + s.Message);
+                Ok("files: the file ending on the TV ends the cast cleanly", WaitState(s, "stopped", 15000) && s.Message.Contains("ended on the TV") && PortClosed(s.Http.Port), s.State + " " + s.Message);
+                f.Kill();
+
+                // 6b. the TV turns the file down: converted on the fly, same session
+                f = StartFake(certDir, py, ffprobe, "--reject-buffered --fetch 4");
+                s = NewFileSession(f, mp4, ffmpeg);
+                s.Start();
+                Ok("files: a file the TV refuses falls back to converting and reaches 'casting'", WaitState(s, "casting", 30000), s.State + " " + s.Message);
+                Ok("files: ...the refused BUFFERED LOAD came first, then a LIVE one", f.Has("REJECTED") && f.Lines.Any(x => x.StartsWith("LOAD http") && x.Contains("LIVE video/mp4") && x.Contains("/cast.mp4")) && s.FileMode == "convert", s.FileMode);
+                Ok("files: ...and the converted stream is H.264 + AAC", f.WaitFor("PROBE", 20000) && f.Find("PROBE").Contains("video:h264") && f.Find("PROBE").Contains("audio:aac"), f.Find("PROBE"));
+                s.Stop(true);
+                Ok("files: stopping the converted file leaves no ffmpeg", s.State == "stopped" && Ffmpegs() == before, s.State + " " + Ffmpegs());
+                f.Kill();
+
+                // 6c. a container the TV cannot play: converted from the start, never offered as a file
+                f = StartFake(certDir, py, ffprobe, "--fetch 4");
+                s = NewFileSession(f, avi, ffmpeg);
+                s.Start();
+                Ok("files: an avi is converted and reaches 'casting'", WaitState(s, "casting", 30000) && s.FileMode == "convert", s.State + " " + s.Message);
+                Ok("files: ...it was never sent as a BUFFERED file, the stream is H.264 + AAC", !f.Lines.Any(x => x.StartsWith("LOAD http") && x.Contains("BUFFERED")) && f.WaitFor("PROBE", 20000) && f.Find("PROBE").Contains("video:h264") && f.Find("PROBE").Contains("audio:aac"), f.Find("PROBE"));
+                s.Stop(true);
+                f.Kill();
+
+                // 6d. a file that is gone
+                f = StartFake(certDir, py, ffprobe, "");
+                s = NewFileSession(f, Path.Combine(mdir, "nothing.mp4"), ffmpeg);
+                s.Start();
+                Ok("files: a missing file is an 'error' and the TV is never contacted", WaitState(s, "error", 10000) && s.Message.Contains("isn't there") && !f.Has("CONNECTED"), s.State + " " + s.Message);
+                f.Kill();
+                Ok("files: without ffmpeg an avi says what to install, an mp4 would not need it", MissingFfmpegFile(avi));
+            }
+            try { Directory.Delete(mdir, true); } catch { }
+            Ok("files: ffmpeg is gone after the file tests", WaitGone(before, 4000));
+
             // 5. ffmpeg missing
             f = StartFake(certDir, py, ffprobe, "");
             s = NewSession(f, false);
@@ -548,6 +643,50 @@ namespace BatteryFloat
             Ok("session: a broken ffmpeg path is an 'error', and the TV is never contacted", WaitState(s, "error", 15000) && !f.Has("CONNECTED"), s.State + " " + s.Message);
             f.Kill();
             Ok("session: a missing ffmpeg says what to install", MissingFfmpegMessage());
+        }
+
+        static bool MakeMedia(string ffmpeg, string args)
+        {
+            try
+            {
+                var psi = new ProcessStartInfo(ffmpeg, "-y -hide_banner -loglevel error " + args);
+                psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi)) { p.StandardError.ReadToEnd(); return p.WaitForExit(60000) && p.ExitCode == 0; }
+            }
+            catch { return false; }
+        }
+
+        static string Sha(string path)
+        {
+            using (var h = System.Security.Cryptography.SHA256.Create())
+            using (var fs = File.OpenRead(path)) return BitConverter.ToString(h.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+        }
+
+        static CastSession NewFileSession(Fake f, string path, string ffmpeg)
+        {
+            var tv = new CastTv(); tv.Id = "fake"; tv.Name = "Fake TV"; tv.Host = "127.0.0.1"; tv.Port = f.Port; tv.Caps = 5;
+            var s = new CastSession(tv, CastTarget.ForFile(path));
+            s.Ffmpeg = ffmpeg;
+            return s;
+        }
+
+        static bool MissingFfmpegFile(string path)
+        {
+            string old = Environment.GetEnvironmentVariable("PATH");
+            string oldLocal = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            try
+            {
+                Environment.SetEnvironmentVariable("PATH", "");
+                Environment.SetEnvironmentVariable("LOCALAPPDATA", Path.Combine(Path.GetTempPath(), "bf-nowhere"));
+                if (CastFfmpeg.Find() != null) return false;
+                var tv = new CastTv(); tv.Name = "T"; tv.Host = "127.0.0.1"; tv.Port = 9;
+                var s = new CastSession(tv, CastTarget.ForFile(path));
+                s.Start();
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 5000 && s.State != "error") Thread.Sleep(30);
+                return s.State == "error" && s.Message.Contains("ffmpeg") && s.Message.Contains("winget install");
+            }
+            finally { Environment.SetEnvironmentVariable("PATH", old); Environment.SetEnvironmentVariable("LOCALAPPDATA", oldLocal); }
         }
 
         static bool MissingFfmpegMessage()
@@ -742,7 +881,7 @@ namespace BatteryFloat
                 ok("ui: click 1 opens the panel with every TV, two buttons each", i.ClickHit("cast") && i.PanelOpen);
                 System.Drawing.Bitmap open = i.Shot();
                 List<string> ids = i.HitIds();
-                ok("ui: each TV row has Full screen and This app, and there is a Rescan", tvs.All(t => ids.Contains("tv:" + t.Id + ":screen") && ids.Contains("tv:" + t.Id + ":app")) && ids.Contains("cast:rescan"));
+                ok("ui: each TV row has Play a file, Full screen and This app, and there is a Rescan", tvs.All(t => ids.Contains("tv:" + t.Id + ":file") && ids.Contains("tv:" + t.Id + ":screen") && ids.Contains("tv:" + t.Id + ":app")) && ids.Contains("cast:rescan"));
                 ok("ui: the panel changes what is drawn", Hash(closed) != Hash(open) && open.Height > closed.Height);
                 ok("ui: no cast yet, so no TV was contacted", i.CastStateName == "");
                 // click 2: Full screen
@@ -781,7 +920,24 @@ namespace BatteryFloat
                 ok("ui: empty state has no TV buttons but keeps Rescan", !i.HitIds().Any(x => x.StartsWith("tv:")) && i.HitIds().Contains("cast:rescan"));
                 i.SetCast(tvs, null, "Google Chrome");
                 i.Shot();
-                ok("ui: without ffmpeg the TV buttons are not clickable", !i.HitIds().Any(x => x.StartsWith("tv:")) && !i.ClickHit("tv:demo1:screen"));
+                ok("ui: without ffmpeg Full screen / This app are not clickable but Play a file is (the TV plays files by itself)",
+                    !i.HitIds().Any(x => x.StartsWith("tv:") && !x.EndsWith(":file")) && !i.ClickHit("tv:demo1:screen") && i.HitIds().Contains("tv:demo1:file"));
+                // a file: the button, and a drop on the row
+                i.SetCast(tvs, "ffmpeg.exe", "Google Chrome");
+                i.Shot();
+                ok("ui: Play a file starts a file cast on that TV", i.ClickHit("tv:demo1:file") && i.CastStateName == "connecting" && !i.PanelOpen);
+                ok("ui: ...and the notice says what is playing where", WaitCast(i, "casting", 5000) && i.NoticeText == "Playing Holiday in Spain.mp4 on Living Room TV", i.NoticeText);
+                i.ClickHit("cast");
+                i.ClickHit("cast");
+                i.Shot();
+                ok("ui: a video dropped on a TV row plays there", i.DropOnRow("demo2", @"C:\Videos\Trip.mkv") && WaitCast(i, "casting", 5000) && i.NoticeText == "Playing Trip.mkv on Bedroom TV", i.NoticeText);
+                i.ClickHit("cast");
+                i.ClickHit("cast");
+                i.Shot();
+                ok("ui: something that isn't a video dropped on a row is refused, nothing starts", i.DropOnRow("demo2", @"C:\Docs\notes.txt") && i.CastStateName == "" && i.NoticeText.Contains("isn't a video"), i.NoticeText);
+                i.ClickHit("cast");
+                i.SetCast(tvs, null, "Google Chrome");
+                i.Shot();
                 // cast=off
                 i.SetCastEnabled(false);
                 i.Shot();
