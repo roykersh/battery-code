@@ -2243,7 +2243,7 @@ namespace BatteryFloat
         FileSystemWatcher credWatch, confWatch;
 
         // ---- cast
-        const float CastW = 96, CastHeadH = 26, CastRowH = 40, CastWinH = 30, CastMsgH = 22, CastFullW = 88, CastAppW = 148, CastFileW = 100, CastMinW = 560;
+        const float CastW = 96, CastHeadH = 26, CastRowH = 40, CastWinH = 30, CastMsgH = 22, CastFullW = 88, CastAppW = 178, CastFileW = 100, CastMinW = 590;
         static readonly int OwnPid = Process.GetCurrentProcess().Id;
         bool castPanel;
         string castMode = "list";                  // "list" (the TVs) or "windows" (pick the window that goes to castPick)

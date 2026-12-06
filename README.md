@@ -21,8 +21,10 @@ builds beside a running copy (a running exe is locked), and `tools\test.cmd` run
 Optional, for the extra features:
 - **Drop to send** needs [Tailscale](https://tailscale.com) installed and signed in here and on the devices you send to
   (PCs, Android or iPhone). Without it the shelf still works, but there are no device buttons.
-- **Cast** needs [ffmpeg](https://ffmpeg.org) (`winget install Gyan.FFmpeg`). It is found on PATH, then in winget's package
-  folder. Without it the Cast panel lists your TVs but shows *Cast needs ffmpeg: winget install Gyan.FFmpeg*.
+- **Cast** plays video files on the TV by itself (no extra tool). **Full screen / This app** use Google Chrome's own casting when
+  Chrome is installed (lowest delay), else [ffmpeg](https://ffmpeg.org) (`winget install Gyan.FFmpeg`, found on PATH, then in
+  winget's package folder). Converting a file the TV cannot play also needs ffmpeg. With neither, the Cast panel lists your TVs
+  but shows *Screen and app casting need ffmpeg: winget install Gyan.FFmpeg (video files don't)*.
 - **Claude accounts** needs [Claude Code](https://claude.com/claude-code) (the `claude` CLI) signed in at least once.
   Without it the account item just says *no saved login*.
 
@@ -57,35 +59,52 @@ Optional, for the extra features:
 - **It never survives a restart.** If the app crashed while it was ON, the next start sees `restore_pending=1` and restores.
 
 ## Cast to a TV (any Google Cast TV, no Chrome menu)
-Two clicks: **Cast**, then **Full screen** or **This app** on the TV's row. The TVs are the ones Chrome's cast menu shows
-(Chromecast, Google TV, Android TV and TVs with Cast built in).
+Two clicks: **Cast**, then **Play a file...**, **Full screen** or **This app** on the TV's row. The TVs are the ones Chrome's
+cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
 - **Click 1: Cast** opens a panel under the top row. It lists the TVs on your Wi-Fi and asks the network only now (a background
   thread, at most a few seconds, never at start-up; **Rescan** asks again). Speakers and speaker groups are left out: only
   devices that can show video are listed. No answer shows *No TVs found - same Wi-Fi?*.
-- **Click 2:** a TV row has two buttons.
-  - **Full screen** casts the primary monitor.
-  - **This app: Google Chrome** casts the window that had focus before you opened the bar (the bar never takes focus, so it is
-    simply the window you were in). If no app was in front there is a *Choose window...* list instead.
-  - A window is cast as **its area of the screen** (a crop), not through the window itself: capturing the window directly gives
-    black frames for Chrome, Edge and Electron apps. So what is on top of that area is what the TV shows, and moving the window
-    afterwards does not move the crop. Resizing it letterboxes.
+- **Click 2:** a TV row has three buttons. Pick the one that matches what you watch, because the delay is very different:
+
+  | Button | What it casts | Delay |
+  |---|---|---|
+  | **Play a file...** (or drop a video file on the row) | a video file from this PC, played by the TV itself | none: the TV reads the file and you seek with its remote |
+  | **Full screen** / **This app: Google Chrome** | the screen, or the window that had focus before you opened the bar, through Chrome's own Cast | a fraction of a second (measured only up to "Chrome started the mirroring"; see below) |
+  | the same two, when Chrome is missing or cannot find the TV | the built-in ffmpeg stream | about 2 s measured (1 s pieces plus the TV's buffer) |
+
+- **Play a file.** The TV pulls the file from a small web server in the widget (HTTP with Range, so it can seek) and plays it
+  with its own decoder: full quality, no encoding on the PC, no delay. A Cast TV plays MP4 / M4V / MOV / MKV / WebM with H.264
+  (8 bit), VP8 or VP9 video and AAC, MP3, Opus, Vorbis or FLAC audio as they are. Anything else (AVI, WMV, HEVC, 10 bit, AC3...)
+  is converted by ffmpeg while it plays, and a file the TV refuses is converted too; converted files play live, so they
+  cannot be seeked from the TV's remote. Without ffmpeg an unplayable format says so and what to install. The file's own sound
+  is the TV's: the PC stays silent.
+- **Full screen / This app through Chrome.** The widget starts a separate Chrome of its own (profile in
+  `%LOCALAPPDATA%\BatteryFloat\cast-chrome`, none of your tabs, a minimized window that is hidden once casting starts) and presses
+  Chrome's Cast for you through DevTools (`Cast.startDesktopMirroring`); the "which screen / window" question is answered with
+  `--auto-select-desktop-capture-source`, so there is no dialog. *This app* picks the window by its title, so two windows with
+  the same title are ambiguous. Chrome's discovery finds this TV on only about half of its starts, so the widget starts Chrome
+  again up to three times (about 10 s each, usually the first or second works), then falls back to the ffmpeg stream and says
+  why in the notice. `cast_engine=stream` in `settings.ini` skips Chrome. Not verified: the sound of a screen cast through
+  Chrome, and several monitors (the screen is picked as *Entire screen*, or *Screen 1* with more than one).
+- **The ffmpeg stream** (fallback). A window is cast as **its area of the screen** (a crop), not through the window itself:
+  capturing the window directly gives black frames for Chrome, Edge and Electron apps. So what is on top of that area is what
+  the TV shows. Sound is what the PC plays (WASAPI loopback, read through COM), AAC in the stream; if the playback device cannot
+  be opened the notice says *(no sound)*. The PC's own volume and mute apply: a muted PC casts silence.
 - **While casting** the button reads **Stop cast - <TV>**: one click stops it. So does the tray menu (right-click > *Stop cast*),
   which also works while the bar is hidden by a fullscreen app. While a cast runs the bar asks Windows to stay out of screen
   capture (Windows 10 2004 and later), so it should not show on the TV.
-- **Sound** is what the PC plays (WASAPI loopback, read through COM, no driver or extra tool), AAC in the stream. If the
-  playback device cannot be opened the cast goes on without sound and the notice says *(no sound)*. The PC's own volume and mute
-  apply: a muted PC casts silence.
-- **How it works.** `ffmpeg` captures (`ddagrab` on the GPU, `gdigrab` as the fallback, for example while the PC is locked) and
-  encodes H.264 (x264 ultrafast, zerolatency, up to 1080p, 30 fps, a keyframe every second) and AAC into a fragmented MP4. A
+- **How the stream works.** `ffmpeg` captures (`ddagrab` on the GPU, `gdigrab` as the fallback, for example while the PC is locked)
+  and encodes H.264 (x264 ultrafast, zerolatency, up to 1080p, 30 fps, a keyframe every second) and AAC into a fragmented MP4. A
   small web server inside the widget, bound to the PC's address on the network that reaches the TV and answering only the TV,
   serves it live. The widget then opens the TV's Cast connection (TLS on port 8009), starts the Default Media Receiver and tells
-  it to play that address as a live stream. ffmpeg runs in a Job Object: if the widget dies, ffmpeg dies with it.
+  it to play that address as a live stream (a file: as a normal buffered video). ffmpeg and Chrome run in a Job Object: if the
+  widget dies, they die with it.
 - **It ends cleanly** when you stop it, when the TV leaves the app or is switched off, when the picture source dies (the window
-  closed) or when the widget exits: ffmpeg is killed, the server's port is closed and the TV is told to stop its player.
-- **Limits.** The delay is a few seconds (one-second pieces plus the TV's own buffer), so it suits slides and video, not games.
-  One cast at a time. Windows asks once to let Battery Code through the firewall (for the TV list and because the TV pulls the
-  stream from your PC): allow it for your private network. Protected video (Netflix and similar) shows black. Only the
-  primary monitor and windows on it are tested.
+  closed, Chrome closed) or when the widget exits: ffmpeg / Chrome are killed, the server's port is closed and the TV is told to
+  stop its player.
+- **Limits.** One cast at a time. Windows asks once to let Battery Code through the firewall (for the TV list and because the TV
+  pulls files and the stream from your PC): allow it for your private network. Protected video (Netflix and similar) shows
+  black when the screen is captured: use the service's own Cast button for that.
 - Right-click > **Cast to a TV...** opens the same panel, and `cast=off` in `settings.ini` hides the whole feature.
 
 ## Drop to send (Taildrop)
@@ -200,6 +219,7 @@ Two clicks: **Cast**, then **Full screen** or **This app** on the TV's row. The 
   |---|---|
   | `autostart`, `hidefullscreen` | the two menu options (1 = on) |
   | `cast` | `off` hides the Cast button and its menu item (default `on`) |
+  | `cast_engine` | `stream` never uses Chrome's mirroring for Full screen / This app, only the ffmpeg stream (default `auto`) |
   | `restore_pending`, `lid_scheme`, `lid_ac`, `lid_dc` | Keep awake: the saved lid-close actions to put back |
   | `account_order` | Claude accounts in auto-switch order (default `Max,Business,Ultra`) |
   | `shelf` | one line per file on the shelf |
@@ -247,11 +267,16 @@ HaloBattery (github.com/HeyOkay/HaloBattery) for those. Thunderbolt/NVMe externa
 - `batteryfloat.exe --pinned-demo`: like `--pinned`, with made-up devices.
 - `batteryfloat.exe --discover <file>`: asks the network for Cast devices for 8 s and writes one line each (name, model,
   capability bits, address, shown or hidden). It sends only the mDNS question; no device is ever connected to.
+- `batteryfloat.exe --cast-test <result> <TV name part> <seconds> file <video> | live | clock <page.html>`: a short cast of neutral
+  content to one real TV for trying the pipeline (never the screen or your windows): a video file, a generated test pattern
+  through the stream, or a window of a throwaway Chrome showing a clock page through Chrome's mirroring. It writes the TV's
+  media status, what the TV runs before and after, and refuses speakers.
 - `batteryfloat.exe --cast-demo <folder>`: draws the Cast button and panel with made-up TVs into PNGs (`cast-*.png`), without
   a window, the network or ffmpeg.
 - `tools\test.cmd [--live]`: builds `bin\batteryfloat.selftest.exe` (the widget plus `tools\selftest.cs`) and runs it. It opens no
   window and never contacts a TV: sessions run against `tools\cast_fake_receiver.py`, a TLS server on 127.0.0.1 that decodes
-  every message with its own protobuf reader, plays the TV and fetches the stream for ffprobe. It covers the CastMessage
+  every message with its own protobuf reader, plays the TV and fetches the stream (or a file with Range requests) for ffprobe;
+  and `tools\cast_fake_chrome.py`, a fake Chrome DevTools server for the Chrome engine. It covers the CastMessage
   encoding, the mDNS parser (made-up packets), the MP4 splitter, the ffmpeg command lines, the HTTP server, the panel and
   the whole connect / load / stop / TV-leaves flows. It needs Python 3 and openssl (Git for Windows has one) for the fake
   receiver's certificate; without them those parts are skipped. `--live` also captures this PC for real into a null sink or
@@ -278,8 +303,10 @@ HaloBattery (github.com/HeyOkay/HaloBattery) for those. Thunderbolt/NVMe externa
   connects or writes anything.
 - **Network**:
   - **Cast** (only after you click Cast): an mDNS question to 224.0.0.251:5353 on each network adapter; a TLS connection to
-    the TV you pick (port 8009); a listening port on your PC's address on that network, answering only that TV. `ffmpeg.exe`
-    is started as a hidden child process and also captures the screen or one window and the sound the PC plays.
+    the TV you pick (port 8009); a listening port on your PC's address on that network, answering only that TV (a video file you
+    chose, or the live stream). `ffmpeg.exe` is started as a hidden child process and captures the screen or one window and the
+    sound the PC plays, or converts a file. With Chrome installed, a separate hidden Chrome (own profile folder) does the casting
+    and talks to this widget only over a DevTools port on 127.0.0.1.
   - **Tailscale:** the local `tailscale.exe` lists your devices and sends the files you drop.
   - **api.anthropic.com:** `/api/oauth/usage`, every 5 min per saved account.
   - **platform.claude.com:** `/v1/oauth/token`, only to refresh an expired login of an account that is not live.
