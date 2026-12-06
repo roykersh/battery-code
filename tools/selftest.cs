@@ -1,0 +1,602 @@
+// Self-test for the Cast backend and panel, compiled together with batteryfloat.cs by tools\test.cmd into
+// bin\batteryfloat.selftest.exe (never shipped). It opens no window and never contacts a real TV: every network test talks
+// to tools\cast_fake_receiver.py on 127.0.0.1, and CastLink refuses any other host while LoopbackOnly is set.
+//
+//   batteryfloat.selftest.exe <result-file> [--live]
+//
+// --live also runs the checks that touch this PC for real: ddagrab / gdigrab capture to a null sink, and opening the
+// default playback device in WASAPI loopback. The result file gets one PASS / FAIL / SKIP line per check.
+
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Drawing;
+using System.IO;
+using System.Linq;
+using System.Net;
+using System.Text;
+using System.Threading;
+
+namespace BatteryFloat
+{
+    static class SelfTest
+    {
+        static readonly StringBuilder log = new StringBuilder();
+        static int pass, fail, skip;
+
+        static void Ok(string name, bool ok, string detail)
+        {
+            if (ok) pass++; else fail++;
+            log.AppendLine((ok ? "PASS  " : "FAIL  ") + name + (detail != null && detail.Length > 0 && !ok ? "   [" + detail + "]" : ""));
+        }
+        static void Ok(string name, bool ok) { Ok(name, ok, null); }
+        static void Skip(string name, string why) { skip++; log.AppendLine("SKIP  " + name + "   [" + why + "]"); }
+
+        [STAThread]
+        public static int Main(string[] args)
+        {
+            string outFile = args.Length > 0 ? args[0] : Path.Combine(Path.GetTempPath(), "batteryfloat-selftest.txt");
+            bool live = args.Contains("--live");
+            CastLink.LoopbackOnly = true;
+            string[] sections = { "protobuf", "mdns", "hub", "ffmpeg", "targets", "http", "ui", "session", "live" };
+            foreach (string sec in sections)
+            {
+                try
+                {
+                    if (sec == "protobuf") Protobuf();
+                    else if (sec == "mdns") MdnsTests();
+                    else if (sec == "hub") HubTests();
+                    else if (sec == "ffmpeg") FfmpegTests();
+                    else if (sec == "targets") TargetTests();
+                    else if (sec == "http") HttpTests();
+                    else if (sec == "ui") UiTests();
+                    else if (sec == "session") SessionTests();
+                    else if (sec == "live") { if (live) LiveTests(); else Skip("live checks", "pass --live to run them"); }
+                }
+                catch (Exception ex) { Ok(sec + " ran to the end", false, ex.GetType().Name + ": " + ex.Message + " " + ex.StackTrace); }
+            }
+            log.AppendLine();
+            log.AppendLine((fail == 0 ? "ALL PASS" : "FAILED") + ": " + pass + " passed, " + fail + " failed, " + skip + " skipped");
+            File.WriteAllText(outFile, log.ToString(), new UTF8Encoding(false));
+            try { Console.Write(log.ToString()); } catch { }
+            return fail == 0 ? 0 : 1;
+        }
+
+        static bool Same(byte[] a, byte[] b) { return a.Length == b.Length && a.SequenceEqual(b); }
+
+        // ------------------------------------------------------------ protobuf
+
+        static void Protobuf()
+        {
+            // assembled by hand, not with the code under test: version 0, "sender-0", "receiver-0", the heartbeat namespace, STRING, the payload
+            string ns = "urn:x-cast:com.google.cast.tp.heartbeat", json = "{\"type\":\"PING\"}";
+            var exp = new List<byte> { 0x08, 0x00, 0x12, 8 };
+            exp.AddRange(Encoding.ASCII.GetBytes("sender-0"));
+            exp.AddRange(new byte[] { 0x1A, 10 }); exp.AddRange(Encoding.ASCII.GetBytes("receiver-0"));
+            exp.AddRange(new byte[] { 0x22, (byte)ns.Length }); exp.AddRange(Encoding.ASCII.GetBytes(ns));
+            exp.AddRange(new byte[] { 0x28, 0x00, 0x32, (byte)json.Length }); exp.AddRange(Encoding.ASCII.GetBytes(json));
+            byte[] body = CastPb.Body("sender-0", "receiver-0", ns, json);
+            Ok("protobuf body matches the hand-assembled bytes", Same(body, exp.ToArray()));
+            byte[] fr = CastPb.Frame("sender-0", "receiver-0", ns, json);
+            Ok("frame = 4-byte big-endian length + body", fr.Length == body.Length + 4 && fr[0] == 0 && fr[1] == 0 && fr[2] == 0 && fr[3] == body.Length && Same(fr.Skip(4).ToArray(), body));
+            CastPb.Msg m = CastPb.Parse(body, body.Length);
+            Ok("protobuf round trip", m.Src == "sender-0" && m.Dst == "receiver-0" && m.Ns == ns && m.Json == json && m.PayloadType == 0 && m.Protocol == 0);
+            // a payload over 127 bytes needs a two-byte varint length; non-ASCII must survive as UTF-8
+            string big = "{\"type\":\"LOAD\",\"title\":\"" + new string('x', 300) + "שלום\"}";
+            byte[] b2 = CastPb.Body("sender-0", "web-1", "urn:x-cast:com.google.cast.media", big);
+            CastPb.Msg m2 = CastPb.Parse(b2, b2.Length);
+            Ok("protobuf long and non-ASCII payload", m2.Json == big && m2.Dst == "web-1");
+            bool threw = false;
+            try { CastPb.Parse(new byte[] { 0x12, 0x40, 1 }, 3); } catch (CastError) { threw = true; }
+            Ok("truncated message is refused", threw);
+        }
+
+        // ------------------------------------------------------------ mDNS: synthetic packets only
+
+        class Pkt
+        {
+            readonly MemoryStream ms = new MemoryStream();
+            readonly Dictionary<string, int> seen = new Dictionary<string, int>();
+            int count;
+            public Pkt() { ms.Write(new byte[12], 0, 12); }
+            void U16(int v) { ms.WriteByte((byte)(v >> 8)); ms.WriteByte((byte)v); }
+            void Name(string n)
+            {
+                string[] parts = n.TrimEnd('.').Split('.');
+                for (int i = 0; i < parts.Length; i++)
+                {
+                    string suffix = string.Join(".", parts.Skip(i).ToArray());
+                    int off;
+                    if (seen.TryGetValue(suffix, out off)) { U16(0xC000 | off); return; }
+                    seen[suffix] = (int)ms.Position;
+                    byte[] b = Encoding.UTF8.GetBytes(parts[i]);
+                    ms.WriteByte((byte)b.Length); ms.Write(b, 0, b.Length);
+                }
+                ms.WriteByte(0);
+            }
+            void Rec(string name, int type, Action rdata)
+            {
+                Name(name); U16(type); U16(1); U16(0); U16(120);
+                long lenPos = ms.Position; U16(0);
+                long start = ms.Position;
+                rdata();
+                long end = ms.Position;
+                ms.Position = lenPos; U16((int)(end - start)); ms.Position = end;
+                count++;
+            }
+            public Pkt Ptr(string svc, string inst) { Rec(svc, 12, delegate { Name(inst); }); return this; }
+            public Pkt Srv(string inst, string host, int port) { Rec(inst, 33, delegate { U16(0); U16(0); U16(port); Name(host); }); return this; }
+            public Pkt Txt(string inst, params string[] kv) { Rec(inst, 16, delegate { foreach (string s in kv) { byte[] b = Encoding.UTF8.GetBytes(s); ms.WriteByte((byte)b.Length); ms.Write(b, 0, b.Length); } }); return this; }
+            public Pkt A(string host, string ip) { Rec(host, 1, delegate { foreach (string o in ip.Split('.')) ms.WriteByte(byte.Parse(o)); }); return this; }
+            public byte[] Bytes()
+            {
+                byte[] b = ms.ToArray();
+                b[2] = 0x84;                       // response, authoritative
+                b[6] = (byte)(count >> 8); b[7] = (byte)count;
+                return b;
+            }
+        }
+
+        static void MdnsTests()
+        {
+            const string Svc = "_googlecast._tcp.local.";
+            var st = new MdnsState();
+            byte[] tv = new Pkt().Ptr(Svc, "Chromecast-aaaa." + Svc)
+                .Srv("Chromecast-aaaa." + Svc, "aaaa.local.", 8009)
+                .Txt("Chromecast-aaaa." + Svc, "id=aaaa", "fn=Test TV one", "md=Model X", "ca=201221", "ve=05")
+                .A("aaaa.local.", "192.0.2.10").Bytes();
+            byte[] spk = new Pkt().Ptr(Svc, "Speaker-bbbb." + Svc)
+                .Srv("Speaker-bbbb." + Svc, "bbbb.local.", 8009)
+                .Txt("Speaker-bbbb." + Svc, "id=bbbb", "fn=Kitchen speaker", "md=Nest Mini", "ca=198660")
+                .A("bbbb.local.", "192.0.2.11").Bytes();
+            byte[] grp = new Pkt().Ptr(Svc, "group-cccc." + Svc)
+                .Srv("group-cccc." + Svc, "cccc.local.", 42001)
+                .Txt("group-cccc." + Svc, "id=cccc", "fn=All speakers", "md=Google Cast Group", "ca=2052")
+                .A("cccc.local.", "192.0.2.12").Bytes();
+            byte[] odd = new Pkt().Ptr(Svc, "dddd." + Svc)   // no A record: the source address is used; the name carries an apostrophe
+                .Srv("dddd." + Svc, "dddd.local.", 8009)
+                .Txt("dddd." + Svc, "id=dddd", "fn=Roy’s Room", "md=SmartTV", "ca=5").Bytes();
+            byte[] nocap = new Pkt().Ptr(Svc, "eeee." + Svc)  // no capability field: judged by the model name
+                .Srv("eeee." + Svc, "eeee.local.", 8009)
+                .Txt("eeee." + Svc, "id=eeee", "fn=Old TV", "md=Chromecast")
+                .A("eeee.local.", "192.0.2.14").Bytes();
+            Mdns.Feed(st, tv, tv.Length, "192.0.2.10");
+            Mdns.Feed(st, spk, spk.Length, "192.0.2.11");
+            Mdns.Feed(st, grp, grp.Length, "192.0.2.12");
+            Mdns.Feed(st, odd, odd.Length, "192.0.2.13");
+            Mdns.Feed(st, nocap, nocap.Length, "192.0.2.14");
+            List<CastTv> all = st.Devices();
+            Ok("mDNS: five devices parsed", all.Count == 5, all.Count.ToString());
+            CastTv one = all.FirstOrDefault(t => t.Id == "aaaa");
+            Ok("mDNS: name, model, host, port, caps from PTR/SRV/TXT/A", one != null && one.Name == "Test TV one" && one.Model == "Model X" && one.Host == "192.0.2.10" && one.Port == 8009 && one.Caps == 201221);
+            Ok("mDNS: a TV with the video-out bit is listed", one != null && one.Video);
+            Ok("mDNS: an audio-only speaker is hidden", !all.First(t => t.Id == "bbbb").Video);
+            CastTv g = all.First(t => t.Id == "cccc");
+            Ok("mDNS: a speaker group is hidden and keeps its own port", !g.Video && g.Port == 42001);
+            CastTv o = all.First(t => t.Id == "dddd");
+            Ok("mDNS: a missing A record falls back to the packet's source; UTF-8 names survive", o.Host == "192.0.2.13" && o.Name == "Roy’s Room" && o.Video);
+            Ok("mDNS: no capability field -> judged by model name", all.First(t => t.Id == "eeee").Video);
+            Ok("mDNS: shown list is exactly the screens", all.Count(t => t.Video) == 3);
+            // damage must not throw or invent devices
+            var rnd = new Random(7);
+            var bad = new MdnsState();
+            for (int i = 0; i < 200; i++)
+            {
+                byte[] junk = new byte[rnd.Next(0, 300)];
+                rnd.NextBytes(junk);
+                Mdns.Feed(bad, junk, junk.Length, "192.0.2.99");
+                byte[] cut = tv.Take(rnd.Next(0, tv.Length)).ToArray();
+                Mdns.Feed(bad, cut, cut.Length, "192.0.2.99");
+            }
+            Ok("mDNS: junk and truncated packets are survived", true);
+            byte[] q = Mdns.Query(Svc, 12, true);
+            Ok("mDNS: the query is a PTR question with the unicast bit", q.Length > 12 && q[5] == 1 && q[q.Length - 4] == 0 && q[q.Length - 3] == 12 && q[q.Length - 2] == 0x80 && q[q.Length - 1] == 1);
+        }
+
+        // ------------------------------------------------------------ the stream hub
+
+        static byte[] Box(string type, int payload)
+        {
+            var b = new byte[8 + payload];
+            int n = b.Length;
+            b[0] = (byte)(n >> 24); b[1] = (byte)(n >> 16); b[2] = (byte)(n >> 8); b[3] = (byte)n;
+            Encoding.ASCII.GetBytes(type).CopyTo(b, 4);
+            for (int i = 8; i < n; i++) b[i] = (byte)(type[0] + i);
+            return b;
+        }
+
+        static void HubTests()
+        {
+            var stream = new List<byte>();
+            stream.AddRange(Box("ftyp", 20)); stream.AddRange(Box("moov", 300));
+            for (int i = 0; i < 5; i++) { stream.AddRange(Box("moof", 40 + i)); stream.AddRange(Box("mdat", 1000 + i)); }
+            byte[] all = stream.ToArray();
+            var hub = new StreamHub();
+            Ok("hub: no client before the init segment exists", hub.AddClient() == null);
+            int pos = 0, step = 1;
+            HubClient early = null;
+            while (pos < all.Length)
+            {
+                int n = Math.Min(step, all.Length - pos);
+                var chunk = new byte[n];
+                Array.Copy(all, pos, chunk, 0, n);
+                hub.Feed(chunk, n);
+                pos += n;
+                step = step * 3 + 1;            // 1, 4, 13, 40 ... boxes arrive cut anywhere
+                if (early == null && hub.InitReady) early = hub.AddClient();
+            }
+            Ok("hub: boxes split from arbitrary chunks, 5 fragments, not corrupt", hub.Fragments == 5 && !hub.Corrupt, hub.Fragments.ToString());
+            Ok("hub: init segment is ftyp + moov", early != null && early.Init.Length == 28 + 308 && Encoding.ASCII.GetString(early.Init, 4, 4) == "ftyp");
+            var h2 = new StreamHub();
+            h2.Feed(all, 28 + 308 + 48 + 1008);       // init + the first fragment
+            HubClient late = h2.AddClient();
+            byte[] rest = all.Skip(28 + 308 + 48 + 1008).ToArray();
+            h2.Feed(rest, rest.Length);
+            var got = new List<byte[]>();
+            byte[] f;
+            while ((f = late.Next(10)) != null) got.Add(f);
+            Ok("hub: a late client gets the init and only the NEXT fragments", got.Count == 4 && Encoding.ASCII.GetString(got[0], 4, 4) == "moof" && late.Init.Length == 28 + 308, got.Count.ToString());
+            // a client that never reads is dropped, feeding continues
+            var h3 = new StreamHub(2);
+            h3.Feed(all, 28 + 308 + 48 + 1008);
+            HubClient slow = h3.AddClient();
+            for (int i = 0; i < 6; i++) { byte[] fr = Box("moof", 10).Concat(Box("mdat", 100)).ToArray(); h3.Feed(fr, fr.Length); }
+            Ok("hub: a slow client is dropped, not waited for", slow.Dead && h3.ClientCount == 0);
+            h3.Close();
+            Ok("hub: closed hub refuses new clients", h3.AddClient() == null);
+            var h4 = new StreamHub();
+            h4.Feed(new byte[] { 0, 0, 0, 0, (byte)'x', (byte)'x', (byte)'x', (byte)'x', 1, 2, 3 }, 11);
+            Ok("hub: a garbage box size marks the stream corrupt", h4.Corrupt);
+        }
+
+        // ------------------------------------------------------------ ffmpeg command lines
+
+        static void FfmpegTests()
+        {
+            var screen = CastWin.ForScreen();
+            var o = new FfOpts();
+            string a = string.Join(" ", CastFfmpeg.BuildArgs(screen, "ddagrab", o).ToArray());
+            Ok("ffmpeg: screen = ddagrab on output 0 at 30 fps, GPU frame downloaded", a.Contains("ddagrab=output_idx=0:framerate=30:draw_mouse=1") && a.Contains("hwdownload,format=bgra"));
+            Ok("ffmpeg: ~1080p cap, even sizes, no pad for the screen", a.Contains("scale=w=1920:h=1080:force_original_aspect_ratio=decrease:force_divisible_by=2") && !a.Contains("pad="));
+            Ok("ffmpeg: x264 ultrafast zerolatency main, no B-frames, keyframe every second", a.Contains("-c:v libx264 -preset ultrafast -tune zerolatency -profile:v main -bf 0") && a.Contains("-g 30 -keyint_min 30"));
+            Ok("ffmpeg: fragmented MP4 to stdout, video only", a.Contains("-f mp4 -movflags frag_keyframe+empty_moov+default_base_moof pipe:1") && a.Contains("-an") && a.Contains("-nostdin"));
+            var w = new CastTarget();
+            w.Screen = false; w.Hwnd = new IntPtr(0x1A2B); w.Title = "Doc - Editor"; w.App = "Editor"; w.HasRect = true; w.Monitor = 1; w.X = 100; w.Y = 50; w.W = 801; w.H = 601;
+            w.ScreenX = 2020; w.ScreenY = 50; w.ScreenW = 801; w.ScreenH = 601;
+            string wa = string.Join(" ", CastFfmpeg.BuildArgs(w, "ddagrab", o).ToArray());
+            Ok("ffmpeg: a window is a ddagrab crop of its screen area on its monitor", wa.Contains("ddagrab=output_idx=1:") && wa.Contains("video_size=800x600:offset_x=100:offset_y=50"));
+            Ok("ffmpeg: a window gets a fixed black canvas", wa.Contains("pad=1920:1080:(ow-iw)/2:(oh-ih)/2:color=black"));
+            Ok("ffmpeg: gdigrab region fallback uses desktop coordinates", string.Join(" ", CastFfmpeg.BuildArgs(w, "gdigrab-region", o).ToArray()).Contains("-offset_x 2020 -offset_y 50 -video_size 800x600 -i desktop"));
+            Ok("ffmpeg: gdigrab hwnd fallback is hex", string.Join(" ", CastFfmpeg.BuildArgs(w, "gdigrab", o).ToArray()).Contains("-i hwnd=0x1a2b"));
+            Ok("ffmpeg: capture order for a screen", string.Join(",", CastFfmpeg.Variants(screen, false).ToArray()) == "ddagrab,gdigrab-screen");
+            Ok("ffmpeg: capture order for a window with / without a rect", string.Join(",", CastFfmpeg.Variants(w, false).ToArray()) == "ddagrab,gdigrab-region,gdigrab,gdigrab-title"
+                && string.Join(",", CastFfmpeg.Variants(new CastTarget { Screen = false, Title = "" }, false).ToArray()) == "gdigrab");
+            var au = new FfOpts(); au.AudioRate = 48000; au.AudioCh = 2; au.AudioFloat = true;
+            string aa = string.Join(" ", CastFfmpeg.BuildArgs(screen, "ddagrab", au).ToArray());
+            Ok("ffmpeg: audio = raw f32 PCM on stdin, mapped, AAC 128k, resampled to 48k", aa.Contains("-use_wallclock_as_timestamps 1 -f f32le -ar 48000 -ac 2 -i pipe:0") && aa.Contains("-map 0:v:0 -map 1:a:0") && aa.Contains("-c:a aac -b:a 128k") && !aa.Contains("-nostdin"));
+            var hw = new FfOpts(); hw.Encoder = "h264_nvenc";
+            Ok("ffmpeg: a hardware encoder gets nv12 and its own flags", string.Join(" ", CastFfmpeg.BuildArgs(screen, "ddagrab", hw).ToArray()).Contains("format=nv12") && string.Join(" ", CastFfmpeg.BuildArgs(screen, "ddagrab", hw).ToArray()).Contains("h264_nvenc -preset p1"));
+            Ok("ffmpeg: quoting", CastFfmpeg.Quote("plain") == "plain" && CastFfmpeg.Quote("a b") == "\"a b\"" && CastFfmpeg.Quote("title=\"x\" y") == "\"title=\\\"x\\\" y\"");
+            string ff = CastFfmpeg.Find();
+            if (ff == null) Skip("ffmpeg: found on this PC", "not installed");
+            else Ok("ffmpeg: found on this PC", File.Exists(ff));
+        }
+
+        // ------------------------------------------------------------ window targets
+
+        static void TargetTests()
+        {
+            var mons = new List<Rectangle> { new Rectangle(0, 0, 1920, 1080), new Rectangle(1920, 0, 2560, 1440) };
+            var r = new RECT(); r.Left = 2000; r.Top = 100; r.Right = 3000; r.Bottom = 700;
+            CastTarget t = CastWin.WindowTarget(new IntPtr(5), "T", "App", r, mons);
+            Ok("target: a window is relative to the monitor holding its centre", t.HasRect && t.Monitor == 1 && t.X == 80 && t.Y == 100 && t.W == 1000 && t.H == 600 && t.ScreenX == 2000);
+            r.Left = -200; r.Top = -50; r.Right = 800; r.Bottom = 600;
+            t = CastWin.WindowTarget(new IntPtr(5), "T", "App", r, mons);
+            Ok("target: clamped to the monitor", t.HasRect && t.Monitor == 0 && t.X == 0 && t.Y == 0 && t.W == 800 && t.H == 600);
+            r.Left = 10; r.Top = 10; r.Right = 20; r.Bottom = 20;
+            Ok("target: a tiny window has no crop (the fallbacks take the window)", !CastWin.WindowTarget(new IntPtr(5), "T", "App", r, mons).HasRect);
+            Ok("label: last ' - ' part of a title", CastWin.LabelFromTitle("Page - YouTube - Google Chrome") == "Google Chrome" && CastWin.LabelFromTitle("Notes") == "Notes" && CastWin.LabelFromTitle("a — b") == "b");
+            Ok("label: shortened with an ellipsis", CastWin.Shorten("0123456789", 6) == "01234…" && CastWin.Shorten("abc", 6) == "abc");
+            Ok("tv: video capability", new CastTv { Caps = 5 }.Video && !new CastTv { Caps = 4 }.Video && !new CastTv { Caps = 5, Model = "Google Cast Group" }.Video);
+        }
+
+        // ------------------------------------------------------------ the HTTP server
+
+        static string Http(int port, string request, int maxBytes, out string status)
+        {
+            using (var c = new System.Net.Sockets.TcpClient("127.0.0.1", port))
+            {
+                c.ReceiveTimeout = 4000;
+                var s = c.GetStream();
+                byte[] rq = Encoding.ASCII.GetBytes(request);
+                s.Write(rq, 0, rq.Length);
+                var ms = new MemoryStream();
+                var buf = new byte[4096];
+                try { int n; while (ms.Length < maxBytes && (n = s.Read(buf, 0, buf.Length)) > 0) ms.Write(buf, 0, n); } catch { }
+                string text = Encoding.ASCII.GetString(ms.ToArray());
+                status = text.Split('\r')[0];
+                return text;
+            }
+        }
+
+        static void HttpTests()
+        {
+            var hub = new StreamHub();
+            byte[] init = Box("ftyp", 20).Concat(Box("moov", 100)).ToArray();
+            byte[] frag = Box("moof", 30).Concat(Box("mdat", 500)).ToArray();
+            hub.Feed(init, init.Length);
+            hub.Feed(frag, frag.Length);        // the init segment is complete once the first moof is seen
+            CastHttp srv = CastHttp.Start(hub, IPAddress.Loopback, "127.0.0.1");
+            string st;
+            Http(srv.Port, "HEAD /cast.mp4 HTTP/1.1\r\nHost: x\r\n\r\n", 4096, out st);
+            Ok("http: HEAD on the stream path is 200", st.Contains("200"), st);
+            Http(srv.Port, "GET /nope HTTP/1.1\r\nHost: x\r\n\r\n", 4096, out st);
+            Ok("http: another path is 404", st.Contains("404"), st);
+            Http(srv.Port, "OPTIONS /cast.mp4 HTTP/1.1\r\nHost: x\r\n\r\n", 4096, out st);
+            Ok("http: CORS preflight is answered", st.Contains("204"), st);
+            // a GET: the init segment arrives, then the fragment published afterwards
+            string body = null;
+            var getter = new Thread(delegate () { string s2; body = Http(srv.Port, "GET /cast.mp4 HTTP/1.1\r\nHost: x\r\nRange: bytes=0-\r\n\r\n", 20000, out s2); });
+            getter.Start();
+            Thread.Sleep(400);
+            hub.Feed(frag, frag.Length);
+            Thread.Sleep(500);
+            srv.Stop();
+            hub.Close();
+            getter.Join(5000);
+            Ok("http: a GET gets 200, video/mp4, the init segment and then live fragments",
+                body != null && body.StartsWith("HTTP/1.0 200") && body.Contains("Content-Type: video/mp4") && body.Length >= 30 + init.Length + frag.Length, body == null ? "no body" : body.Length.ToString());
+            Ok("http: the server is gone after Stop (port released)", PortClosed(srv.Port));
+            var hub2 = new StreamHub();
+            hub2.Feed(init, init.Length);
+            CastHttp locked = CastHttp.Start(hub2, IPAddress.Loopback, "203.0.113.9");   // the 'TV' is somebody else
+            Http(locked.Port, "GET /cast.mp4 HTTP/1.1\r\nHost: x\r\n\r\n", 4096, out st);
+            Ok("http: anyone but the TV's address gets 403", st.Contains("403"), st);
+            locked.Stop();
+            bool refused = false;
+            try { new CastLink().Connect("192.0.2.77", 8009, 500); } catch (CastError) { refused = true; }
+            Ok("guard: the tests refuse to connect to a non-loopback host", refused);
+            Ok("route: LAN address picked for a loopback host", CastNet.LanIpFor("127.0.0.1") == "127.0.0.1");
+        }
+
+        static bool PortClosed(int port)
+        {
+            for (int i = 0; i < 15; i++)    // the listener closes on its own thread: give it a moment
+            {
+                try { using (new System.Net.Sockets.TcpClient("127.0.0.1", port)) { } } catch { return true; }
+                Thread.Sleep(100);
+            }
+            return false;
+        }
+
+        // ------------------------------------------------------------ the panel, rendered offscreen
+
+        static void UiTests()
+        {
+            UiCases.Run(Ok, Skip);
+        }
+
+        // ------------------------------------------------------------ whole sessions against the fake receiver
+
+        class Fake
+        {
+            public Process P;
+            public readonly List<string> Lines = new List<string>();
+            public int Port;
+            public string Dir;
+            public bool Has(string s) { lock (Lines) return Lines.Any(l => l.Contains(s)); }
+            public string Find(string s) { lock (Lines) return Lines.FirstOrDefault(l => l.Contains(s)); }
+            public bool WaitFor(string s, int ms) { var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { if (Has(s)) return true; Thread.Sleep(50); } return false; }
+            public void Kill() { try { if (!P.HasExited) P.Kill(); } catch { } }
+        }
+
+        static string Where(string name)
+        {
+            foreach (string d in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(';'))
+                try { string f = Path.Combine(d.Trim().Trim('"'), name); if (d.Trim().Length > 0 && File.Exists(f)) return f; } catch { }
+            return null;
+        }
+
+        static Fake StartFake(string certDir, string py, string ffprobe, string extra)
+        {
+            var f = new Fake();
+            f.Dir = Path.Combine(Path.GetTempPath(), "bf-cast-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(f.Dir);
+            string script = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "tools", "cast_fake_receiver.py");
+            string pyArgs = py.EndsWith("py.exe", StringComparison.OrdinalIgnoreCase) ? "-3.13 " : "";
+            var psi = new ProcessStartInfo(py, pyArgs + "\"" + Path.GetFullPath(script) + "\" --cert \"" + Path.Combine(certDir, "c.pem") + "\" --key \"" + Path.Combine(certDir, "k.pem") +
+                "\" --out \"" + f.Dir + "\" --ffprobe \"" + ffprobe + "\" " + extra);
+            psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.RedirectStandardOutput = true; psi.RedirectStandardError = true;
+            f.P = Process.Start(psi);
+            var t = new Thread(delegate () { string l; try { while ((l = f.P.StandardOutput.ReadLine()) != null) lock (f.Lines) f.Lines.Add(l); } catch { } });
+            t.IsBackground = true; t.Start();
+            var e = new Thread(delegate () { string l; try { while ((l = f.P.StandardError.ReadLine()) != null) lock (f.Lines) f.Lines.Add("STDERR " + l); } catch { } });
+            e.IsBackground = true; e.Start();
+            if (!f.WaitFor("READY", 15000)) { f.Kill(); return null; }
+            f.Port = int.Parse(f.Find("READY").Split(' ')[1]);
+            return f;
+        }
+
+        static int Ffmpegs() { return Process.GetProcessesByName("ffmpeg").Length; }
+
+        static CastSession NewSession(Fake f, bool audio)
+        {
+            var tv = new CastTv(); tv.Id = "fake"; tv.Name = "Fake TV"; tv.Host = "127.0.0.1"; tv.Port = f.Port; tv.Caps = 5;
+            var s = new CastSession(tv, CastWin.ForScreen());
+            s.TestVideo = "testsrc2=size=640x360:rate=30";
+            if (audio) s.TestAudio = "sine=frequency=440:sample_rate=48000";
+            return s;
+        }
+
+        static bool WaitState(CastSession s, string state, int ms) { var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { if (s.State == state) return true; Thread.Sleep(50); } return false; }
+
+        static void SessionTests()
+        {
+            string ffmpeg = CastFfmpeg.Find();
+            string ffprobe = ffmpeg == null ? null : Path.Combine(Path.GetDirectoryName(ffmpeg), "ffprobe.exe");
+            string certDir = Environment.GetEnvironmentVariable("BF_CAST_CERT");
+            string py = Where("py.exe") ?? Where("python.exe");
+            if (ffmpeg == null || ffprobe == null || !File.Exists(ffprobe) || certDir == null || !File.Exists(Path.Combine(certDir, "c.pem")) || py == null)
+            {
+                Skip("session tests against the fake receiver", "need ffmpeg+ffprobe, python and a test certificate (run tools\\test.cmd)");
+                return;
+            }
+            int before = Ffmpegs();
+
+            // 1. the whole flow with picture and sound
+            Fake f = StartFake(certDir, py, ffprobe, "--fetch 4");
+            if (f == null) { Ok("fake receiver started", false); return; }
+            var states = new List<string>();
+            CastSession s = NewSession(f, true);
+            s.OnState = delegate (CastSession x, string st, string m) { lock (states) states.Add(st); };
+            s.Start();
+            bool casting = WaitState(s, "casting", 25000);
+            Ok("session: reaches 'casting' against the fake receiver", casting, s.State + " " + s.Message);
+            Ok("session: the receiver saw CONNECT, LAUNCH of the Default Media Receiver, CONNECT to the app, LOAD",
+                f.Has("MSG connection CONNECT dst=receiver-0") && f.Has("MSG receiver LAUNCH") && f.Has("MSG connection CONNECT dst=web-1") && f.Has("MSG media LOAD"));
+            Ok("session: every message decoded by an independent protobuf reader, required fields present", f.Has("PB ok") && !f.Has("PB BAD"), f.Find("PB BAD"));
+            string load = f.Find("LOAD http");
+            Ok("session: LOAD is a LIVE video/mp4 on a LAN URL for the session", load != null && load.Contains("LIVE video/mp4") && load.Contains("session=sess-1") && load.Contains("http://127.0.0.1:") && load.Contains("/cast.mp4") && load.Contains("autoplay=True"), load);
+            Ok("session: heartbeat is answered", f.WaitFor("MSG heartbeat PONG", 8000));
+            Ok("session: the 'TV' fetched the stream and ffprobe finds H.264 video and AAC audio",
+                f.WaitFor("PROBE", 20000) && f.Find("PROBE").Contains("video:h264") && f.Find("PROBE").Contains("audio:aac"), f.Find("PROBE") ?? f.Find("FETCH"));
+            Ok("session: ffmpeg is running while casting", Ffmpegs() > before);
+            int port = s.Http != null ? s.Http.Port : 0;
+            s.Stop(true);
+            Ok("session: Stop -> 'stopped', ffmpeg gone, HTTP port closed", s.State == "stopped" && Ffmpegs() == before && PortClosed(port), s.State + " ffmpeg=" + Ffmpegs() + " before=" + before);
+            Ok("session: Stop tells the TV to quit its player", f.WaitFor("STOP sess-1", 3000));
+            s.Stop(true);
+            Ok("session: Stop twice is harmless; the states ran connecting, casting, stopped once", states.Count(x => x == "stopped") == 1 && states.IndexOf("connecting") < states.IndexOf("casting"), string.Join(",", states.ToArray()));
+            f.Kill();
+
+            // 2. video only, and the TV leaves the app
+            f = StartFake(certDir, py, ffprobe, "--fetch 3 --leave-after 3");
+            s = NewSession(f, false);
+            s.Start();
+            Ok("session: video-only reaches casting", WaitState(s, "casting", 25000), s.State + " " + s.Message);
+            Ok("session: the TV leaving the app ends the cast ('stopped'), once, with a clear message", WaitState(s, "stopped", 15000) && s.Message.Contains("left"), s.State + " " + s.Message);
+            Ok("session: ...and tears everything down", WaitGone(before, 4000) && PortClosed(s.Http.Port));
+            Ok("session: video-only stream is H.264 with no audio track", f.WaitFor("PROBE", 10000) && f.Find("PROBE").Contains("video:h264") && !f.Find("PROBE").Contains("audio:"), f.Find("PROBE"));
+            f.Kill();
+
+            // 3. the connection drops
+            f = StartFake(certDir, py, ffprobe, "--fetch 3 --close-after 3");
+            s = NewSession(f, false);
+            s.Start();
+            WaitState(s, "casting", 25000);
+            Ok("session: a dropped connection ends the cast", WaitState(s, "stopped", 15000), s.State + " " + s.Message);
+            Ok("session: ...and kills ffmpeg", WaitGone(before, 4000));
+            f.Kill();
+
+            // 4. the user stops while it is still connecting (no receiver listening: the connect fails fast, and a stop races it)
+            var tv = new CastTv(); tv.Id = "x"; tv.Name = "Nobody"; tv.Host = "127.0.0.1"; tv.Port = 9;
+            s = new CastSession(tv, CastWin.ForScreen());
+            s.TestVideo = "testsrc2=size=320x180:rate=30";
+            s.Start();
+            Ok("session: no receiver -> 'error' with a message, ffmpeg cleaned up", WaitState(s, "error", 25000) && s.Message.Length > 0 && WaitGone(before, 4000), s.State + " " + s.Message);
+
+            // 5. ffmpeg missing
+            f = StartFake(certDir, py, ffprobe, "");
+            s = NewSession(f, false);
+            s.TestVideo = null;
+            s.Ffmpeg = Path.Combine(f.Dir, "no-such-ffmpeg.exe");
+            s.Start();
+            Ok("session: a broken ffmpeg path is an 'error', and the TV is never contacted", WaitState(s, "error", 15000) && !f.Has("CONNECTED"), s.State + " " + s.Message);
+            f.Kill();
+            Ok("session: a missing ffmpeg says what to install", MissingFfmpegMessage());
+        }
+
+        static bool MissingFfmpegMessage()
+        {
+            string old = Environment.GetEnvironmentVariable("PATH");
+            string oldLocal = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+            try
+            {
+                Environment.SetEnvironmentVariable("PATH", "");
+                Environment.SetEnvironmentVariable("LOCALAPPDATA", Path.Combine(Path.GetTempPath(), "bf-nowhere"));
+                if (CastFfmpeg.Find() != null) return false;
+                var tv = new CastTv(); tv.Name = "T"; tv.Host = "127.0.0.1"; tv.Port = 9;
+                var s = new CastSession(tv, CastWin.ForScreen());
+                s.Start();
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 5000 && s.State != "error") Thread.Sleep(30);
+                return s.State == "error" && s.Message.Contains("ffmpeg") && s.Message.Contains("winget install");
+            }
+            finally { Environment.SetEnvironmentVariable("PATH", old); Environment.SetEnvironmentVariable("LOCALAPPDATA", oldLocal); }
+        }
+
+        static bool WaitGone(int before, int ms) { var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { if (Ffmpegs() <= before) return true; Thread.Sleep(100); } return false; }
+
+        // BF_TONE=1: plays 0.7 s of a 440 Hz tone at -60 dBFS (inaudible) on the default device and checks that the loopback hears it
+        static void ToneTest()
+        {
+            var wav = new MemoryStream();
+            int rate = 48000, n = rate * 7 / 10;
+            var w = new BinaryWriter(wav);
+            w.Write(Encoding.ASCII.GetBytes("RIFF")); w.Write(36 + n * 2); w.Write(Encoding.ASCII.GetBytes("WAVEfmt ")); w.Write(16); w.Write((short)1); w.Write((short)1);
+            w.Write(rate); w.Write(rate * 2); w.Write((short)2); w.Write((short)16); w.Write(Encoding.ASCII.GetBytes("data")); w.Write(n * 2);
+            for (int i = 0; i < n; i++) w.Write((short)(33 * Math.Sin(2 * Math.PI * 440 * i / rate)));
+            wav.Position = 0;
+            var la = new LoopbackAudio();
+            var sink = new MemoryStream();
+            if (!la.Start(sink)) { Ok("live tone: loopback starts", false, la.Error); return; }
+            Thread.Sleep(300);
+            using (var sp = new System.Media.SoundPlayer(wav)) sp.PlaySync();
+            Thread.Sleep(300);
+            la.Stop();
+            Ok("live tone: loopback hears a -60 dBFS tone played on this PC (peak " + la.Peak.ToString("0.0000") + ", " + la.Frames + " real frames, " + la.Packets + " packets, " + la.FlaggedSilent + " flagged silent)", la.Frames > 0 && la.Peak > 0.0005f);
+        }
+
+        // ------------------------------------------------------------ this PC, for real (--live)
+
+        static void LiveTests()
+        {
+            string ff = CastFfmpeg.Find();
+            if (ff == null) { Skip("live: capture", "no ffmpeg"); }
+            else
+            {
+                CastTarget screen = CastWin.ForScreen();
+                foreach (string v in new[] { "ddagrab", "gdigrab-screen" })
+                {
+                    var o = new FfOpts();
+                    List<string> args = CastFfmpeg.BuildArgs(screen, v, o);
+                    int i = args.IndexOf("pipe:1");
+                    args.RemoveRange(args.IndexOf("-flush_packets"), args.Count - args.IndexOf("-flush_packets"));
+                    args.AddRange(new[] { "-t", "2", "-f", "null", "-" });
+                    string text = CastFfmpeg.RunCapture(ff, string.Join(" ", args.Select(a => CastFfmpeg.Quote(a)).ToArray()), 30000);
+                    bool ok = text.Contains("frame=") || (!text.Contains("Error") && !text.Contains("Invalid") && !text.Contains("Cannot"));
+                    Ok("live: " + v + " captures the primary screen for 2 s (null sink)", ok, text.Length > 300 ? text.Substring(text.Length - 300) : text);
+                }
+            }
+            if (Environment.GetEnvironmentVariable("BF_TONE") == "1") ToneTest();
+            var la = new LoopbackAudio();
+            bool open = la.Probe();
+            Ok("live: WASAPI loopback opens on the default playback device (" + (open ? la.Rate + " Hz, " + la.Channels + " ch, " + (la.Float ? "float" : "16 bit") : la.Error) + ")", open, la.Error);
+            if (open && ff != null)
+            {
+                // a short run piped into ffmpeg: whatever is playing (or silence) must arrive as a clean AAC stream
+                var psi = new ProcessStartInfo(ff, "-hide_banner -loglevel error -f " + (la.Float ? "f32le" : "s16le") + " -ar " + la.Rate + " -ac " + la.Channels + " -i pipe:0 -t 2 -c:a aac -f null -");
+                psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.RedirectStandardInput = true; psi.RedirectStandardError = true;
+                using (Process p = Process.Start(psi))
+                {
+                    var la2 = new LoopbackAudio();
+                    bool started = la2.Start(p.StandardInput.BaseStream);
+                    Thread.Sleep(2500);
+                    la2.Stop();
+                    try { p.StandardInput.Close(); } catch { }
+                    string err = p.StandardError.ReadToEnd();
+                    p.WaitForExit(10000);
+                    Ok("live: loopback PCM (silence-padded) is accepted by ffmpeg (" + la2.Frames + " frames, " + la2.SilentFrames + " padded)", started && p.ExitCode == 0 && la2.Frames + la2.SilentFrames > 0, err + " exit " + p.ExitCode);
+                }
+            }
+        }
+    }
+}
+
+namespace BatteryFloat
+{
+    static class UiCases
+    {
+        public static void Run(Action<string, bool> ok, Action<string, string> skip) { skip("ui", "not written yet"); }
+    }
+}
