@@ -844,6 +844,7 @@ namespace BatteryFloat
     {
         public bool Autostart = true, HideFullscreen = true;
         public bool Cast = true;   // cast=off in settings.ini hides the Cast button
+        public string CastEngine = "auto";   // cast_engine=stream: never use Chrome's mirroring, always the built-in ffmpeg stream
         // keep awake: the lid-close values saved before it was switched on, restored when it goes off (or on the next start)
         public bool RestorePending;
         public string LidScheme = "";
@@ -874,6 +875,7 @@ namespace BatteryFloat
                     if (k == "autostart") s.Autostart = v != "0";
                     else if (k == "hidefullscreen") s.HideFullscreen = v != "0";
                     else if (k == "cast") s.Cast = !(v == "off" || v == "0" || v == "false" || v == "no");
+                    else if (k == "cast_engine") s.CastEngine = v == "stream" || v == "ffmpeg" ? "stream" : "auto";
                     else if (k == "restore_pending") s.RestorePending = v == "1";
                     else if (k == "lid_scheme") s.LidScheme = v;
                     else if (k == "lid_ac" && int.TryParse(v, out n)) s.LidAc = n;
@@ -2135,6 +2137,7 @@ namespace BatteryFloat
         public Island(Settings cfg, bool pinned)
         {
             this.cfg = cfg;
+            if (cfg != null) CastSession.Engine = cfg.CastEngine;
             this.pinned = pinned;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -3019,7 +3022,8 @@ namespace BatteryFloat
             RefreshFgLabel();
             if (!full)
             {
-                castFfmpeg = CastFfmpeg.Find();
+                // "castFfmpeg" is the capture engine the buttons need: ffmpeg, or Chrome's own mirroring
+                castFfmpeg = CastFfmpeg.Find() ?? (CastSession.Engine != "stream" && ChromeMirror.Find() != null ? "chrome" : null);
                 castTvs = castScan.Shown();
                 castScan.OnChange = delegate { Post(delegate { castTvs = castScan.Shown(); if (castPanel) { Relayout(); Render(); } }); };
                 castScan.Start(7000, true);   // looks on a worker thread, and only now: not at start-up
@@ -3091,7 +3095,7 @@ namespace BatteryFloat
             if (state == "casting")
             {
                 castState = "casting";
-                Notice(sess.Target.File != null ? msg : "Casting " + (sess.Target.Screen ? "the screen" : sess.Target.Label) + " to " + sess.Tv.Name + (sess.AudioIncluded ? "" : " (no sound)"));
+                Notice(sess.Target.File != null ? msg : "Casting " + (sess.Target.Screen ? "the screen" : sess.Target.Label) + " to " + sess.Tv.Name + (sess.AudioIncluded || sess.EngineUsed == "chrome" ? "" : " (no sound)"));
             }
             else if (state == "stopped" || state == "error")
             {
@@ -5824,6 +5828,10 @@ namespace BatteryFloat
         public int FetchWaitMs = 15000;                   // how long the TV may take to start pulling the stream once it says PLAYING
         public bool InJob;                                // ffmpeg is in the kill-on-close Job Object
         public Action<string> Trace;                      // --cast-test: every media status the TV sends, one line each
+        public static string Engine = "auto";             // "auto": Chrome's mirroring when Chrome is installed, else the stream; "stream": always the stream
+        public string ChromeExe, ChromeSource, ChromeProfile, EngineUsed = "", Note = "";   // the tests / --cast-test can pin Chrome and the window it picks
+        public int ChromeWaitMs = 10000;                  // how long one Chrome start may take to list the TV
+        ChromeMirror chrome;
 
         LoopbackAudio audio;
         CastLink link;
@@ -5871,6 +5879,8 @@ namespace BatteryFloat
                 Set("connecting", "Connecting to " + Tv.Name + "...");
                 if (Demo) { DemoRun(); return; }
                 if (Target.File != null) { RunFile(); return; }
+                if (TestVideo == null && Engine != "stream" && RunChrome()) return;
+                EngineUsed = "stream";
                 string ff = Ffmpeg ?? CastFfmpeg.Find();
                 if (ff == null) throw new CastError("Cast needs ffmpeg: winget install Gyan.FFmpeg");
                 string enc = TestVideo != null ? "libx264" : CastFfmpeg.PickEncoder(ff);
@@ -5924,6 +5934,59 @@ namespace BatteryFloat
             finally
             {
                 if (stopping.WaitOne(0)) { Teardown(); Set("stopped", "Cast stopped."); }
+            }
+        }
+
+        // ---- Chrome's mirroring: the screen or one window, through a dedicated Chrome (see ChromeMirror). false = not possible here,
+        // the caller carries on with the ffmpeg stream
+        bool RunChrome()
+        {
+            string exe = ChromeExe ?? ChromeMirror.Find();
+            string src = ChromeSource ?? (Target.Screen ? (System.Windows.Forms.Screen.AllScreens.Length > 1 ? "Screen 1" : "Entire screen") : Target.Title);
+            if (exe == null || string.IsNullOrEmpty(src)) { Note = exe == null ? "Chrome is not installed" : "the window has no title"; return false; }
+            var cm = new ChromeMirror();
+            try
+            {
+                // Chrome's own discovery finds this TV within ~6 s on about half of its starts and not at all on the others (the speakers always show):
+                // a fresh Chrome is the cure, so up to three tries, then the stream
+                for (int attempt = 1; ; attempt++)
+                {
+                    Set("connecting", attempt == 1 ? "Starting Chrome's Cast..." : "Starting Chrome's Cast (try " + attempt + ")...");
+                    cm = new ChromeMirror();
+                    chrome = cm;
+                    cm.Launch(exe, ChromeProfile ?? Path.Combine(Settings.Dir, "cast-chrome"), src, Tv.Name);
+                    Check();
+                    if (cm.WaitForSink(attempt < 3 ? ChromeWaitMs : ChromeWaitMs + 4000, delegate { return stopping.WaitOne(0); })) break;
+                    Check();
+                    string saw = string.Join(", ", cm.Sinks.ToArray());
+                    cm.Stop();
+                    chrome = null;
+                    if (attempt >= 3) throw new CastFallback("Chrome did not find " + Tv.Name + " in 3 tries (it saw: " + saw + ")");
+                }
+                Check();
+                Set("connecting", "Connecting to " + Tv.Name + "...");
+                cm.StartMirroring();
+                if (!cm.WaitForSession(20000, delegate { return stopping.WaitOne(0); })) { Check(); throw new CastFallback("Chrome did not start casting. " + cm.LastIssue); }
+                Check();
+                EngineUsed = "chrome";
+                cm.HideWindow();
+                Set("casting", "Casting to " + Tv.Name);
+                int idle = 0;
+                while (!stopping.WaitOne(500))
+                {
+                    if (!cm.Alive) { Fail("Chrome's cast stopped (Chrome closed)."); return true; }
+                    idle = cm.Session == null ? idle + 1 : 0;
+                    if (idle >= 4) { End("The TV left the cast."); return true; }
+                }
+                return true;
+            }
+            catch (CastFallback ex)
+            {
+                Note = ex.Message;
+                try { cm.Stop(); } catch { }
+                chrome = null;
+                Set("connecting", "Connecting to " + Tv.Name + "...");
+                return false;
             }
         }
 
@@ -6262,6 +6325,7 @@ namespace BatteryFloat
             // local processes and sockets first (instant); the TV is told to quit its player last and bounded, because a TV that
             // has vanished would otherwise hold this up for a socket timeout
             try { if (audio != null) audio.Stop(); } catch { }
+            try { if (chrome != null) chrome.Stop(); } catch { }
             KillProc();
             try { if (Hub != null) Hub.Close(); } catch { }
             try { if (Http != null) Http.Stop(); } catch { }
@@ -6281,6 +6345,293 @@ namespace BatteryFloat
         }
     }
 
+    // ---------------------------------------------------------------- Chrome's own mirroring, driven over DevTools
+    //
+    // Chrome casts the screen / a window to a TV with its Cast Streaming protocol (a real-time encode, ~0.3 s) instead of a
+    // fragmented MP4 over HTTP (seconds behind). The widget starts a DEDICATED Chrome for that (its own profile folder, a window parked
+    // off screen, none of the user's tabs), and presses Chrome's Cast through the DevTools "Cast" domain: Cast.startDesktopMirroring.
+    // The "which screen / window?" picker is answered by --auto-select-desktop-capture-source, so there is no dialog.
+
+    // a failure that means "this engine cannot do it": the session carries on with the ffmpeg stream instead
+    sealed class CastFallback : Exception { public CastFallback(string m) : base(m) { } }
+
+    // DevTools over a WebSocket, by hand (System.Net.WebSockets): requests with ids, answers matched by id, everything else is an event
+    sealed class CdpClient
+    {
+        System.Net.WebSockets.ClientWebSocket ws;
+        Thread reader;
+        int nextId;
+        readonly Dictionary<int, string> answers = new Dictionary<int, string>();
+        readonly object lk = new object();
+        public Action<string, Dictionary<string, object>> OnEvent;
+        public volatile bool Closed;
+
+        public void Connect(string url)
+        {
+            ws = new System.Net.WebSockets.ClientWebSocket();
+            if (!ws.ConnectAsync(new Uri(url), CancellationToken.None).Wait(8000)) throw new CastFallback("Chrome's DevTools did not answer.");
+            reader = new Thread(ReadLoop); reader.IsBackground = true; reader.Name = "cdp-reader"; reader.Start();
+        }
+
+        void ReadLoop()
+        {
+            var buf = new byte[64 * 1024];
+            try
+            {
+                while (ws.State == System.Net.WebSockets.WebSocketState.Open)
+                {
+                    var ms = new MemoryStream();
+                    System.Net.WebSockets.WebSocketReceiveResult r;
+                    do
+                    {
+                        r = ws.ReceiveAsync(new ArraySegment<byte>(buf), CancellationToken.None).Result;
+                        if (r.MessageType == System.Net.WebSockets.WebSocketMessageType.Close) { Closed = true; lock (lk) Monitor.PulseAll(lk); return; }
+                        ms.Write(buf, 0, r.Count);
+                    } while (!r.EndOfMessage);
+                    string json = Encoding.UTF8.GetString(ms.ToArray());
+                    Dictionary<string, object> d = null;
+                    try { d = new JavaScriptSerializer { MaxJsonLength = 16 * 1024 * 1024 }.DeserializeObject(json) as Dictionary<string, object>; } catch { }
+                    if (d == null) continue;
+                    object id;
+                    if (d.TryGetValue("id", out id)) { lock (lk) { answers[Convert.ToInt32(id)] = json; Monitor.PulseAll(lk); } }
+                    else
+                    {
+                        object m, p;
+                        d.TryGetValue("method", out m); d.TryGetValue("params", out p);
+                        Action<string, Dictionary<string, object>> cb = OnEvent;
+                        if (cb != null && m != null) try { cb(m.ToString(), p as Dictionary<string, object>); } catch { }
+                    }
+                }
+            }
+            catch { }
+            Closed = true;
+            lock (lk) Monitor.PulseAll(lk);
+        }
+
+        // sends a command and waits for its answer; returns the raw JSON of the answer, or throws with DevTools' own error text
+        public string Call(string method, string paramsJson, int timeoutMs)
+        {
+            int id = Interlocked.Increment(ref nextId);
+            byte[] b = Encoding.UTF8.GetBytes("{\"id\":" + id + ",\"method\":\"" + method + "\",\"params\":" + (paramsJson ?? "{}") + "}");
+            if (!ws.SendAsync(new ArraySegment<byte>(b), System.Net.WebSockets.WebSocketMessageType.Text, true, CancellationToken.None).Wait(timeoutMs)) throw new CastFallback("Chrome did not take the command.");
+            var sw = Stopwatch.StartNew();
+            lock (lk)
+            {
+                while (!answers.ContainsKey(id))
+                {
+                    if (Closed) throw new CastFallback("Chrome closed.");
+                    int left = timeoutMs - (int)sw.ElapsedMilliseconds;
+                    if (left <= 0) throw new CastFallback("Chrome did not answer " + method + ".");
+                    Monitor.Wait(lk, Math.Min(left, 500));
+                }
+                string a = answers[id]; answers.Remove(id);
+                if (a.Contains("\"error\"")) throw new CastFallback(method + ": " + (Regex.Match(a, "\"message\":\"([^\"]*)\"").Groups[1].Value));
+                return a;
+            }
+        }
+
+        public void Close() { try { if (ws != null) ws.Abort(); } catch { } Closed = true; }
+    }
+
+    sealed class ChromeMirror
+    {
+        public Process Proc;
+        public string SinkSession;                         // what Chrome says the TV is doing ("Casting screen"), null when idle
+        public volatile bool SawSink;                      // the TV's name has been listed by Chrome at least once
+        public readonly List<string> Sinks = new List<string>();
+        public string LastIssue = "";
+        public string Exe;
+        CdpClient cdp;
+        string sinkName;
+        readonly object lk = new object();
+        readonly ManualResetEvent changed = new ManualResetEvent(false);
+
+        [DllImport("user32.dll")] static extern bool EnumWindows(EnumProc cb, IntPtr l);
+        delegate bool EnumProc(IntPtr h, IntPtr l);
+        [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [DllImport("user32.dll")] static extern bool ShowWindow(IntPtr h, int cmd);
+
+        public static string Find()
+        {
+            foreach (string root in new[] { Environment.GetEnvironmentVariable("ProgramFiles"), Environment.GetEnvironmentVariable("ProgramFiles(x86)"), Environment.GetEnvironmentVariable("LOCALAPPDATA") })
+            {
+                if (string.IsNullOrEmpty(root)) continue;
+                string p = Path.Combine(root, "Google", "Chrome", "Application", "chrome.exe");
+                if (File.Exists(p)) return p;
+            }
+            return null;
+        }
+
+        static int FreePort()
+        {
+            var l = new System.Net.Sockets.TcpListener(IPAddress.Loopback, 0);
+            l.Start();
+            int p = ((IPEndPoint)l.LocalEndpoint).Port;
+            l.Stop();
+            return p;
+        }
+
+        // starts the dedicated Chrome, connects DevTools and switches Cast discovery on
+        public void Launch(string exe, string profile, string source, string tvName)
+        {
+            Exe = exe; sinkName = tvName;
+            int port = FreePort();
+            Directory.CreateDirectory(profile);
+            var args = new List<string> { "--user-data-dir=" + profile, "--remote-debugging-port=" + port, "--no-first-run", "--no-default-browser-check", "--lang=en-US",
+                "--start-minimized", "--window-size=320,200", "--disable-session-crashed-bubble", "--hide-crash-restore-bubble",
+                "--auto-select-desktop-capture-source=" + source, "about:blank" };
+            var psi = new ProcessStartInfo(exe, string.Join(" ", args.Select(a => CastFfmpeg.Quote(a)).ToArray()));
+            psi.UseShellExecute = false;
+            Proc = Process.Start(psi);
+            CastJob.Assign(Proc);
+            string wsUrl = null;
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < 20000 && wsUrl == null)
+            {
+                if (Proc.HasExited) throw new CastFallback("Chrome exited at start.");
+                try
+                {
+                    var req = (System.Net.HttpWebRequest)System.Net.WebRequest.Create("http://127.0.0.1:" + port + "/json");
+                    req.Timeout = 1500;
+                    using (var rs = new StreamReader(req.GetResponse().GetResponseStream()))
+                    {
+                        var list = new JavaScriptSerializer().DeserializeObject(rs.ReadToEnd()) as object[];
+                        foreach (object o in list ?? new object[0])
+                        {
+                            var d = o as Dictionary<string, object>;
+                            if (d != null && d.ContainsKey("type") && d["type"].ToString() == "page" && d.ContainsKey("webSocketDebuggerUrl")) { wsUrl = d["webSocketDebuggerUrl"].ToString(); break; }
+                        }
+                    }
+                }
+                catch { Thread.Sleep(200); }
+            }
+            if (wsUrl == null) throw new CastFallback("Chrome's DevTools did not come up.");
+            cdp = new CdpClient();
+            cdp.OnEvent = OnEvent;
+            cdp.Connect(wsUrl);
+            cdp.Call("Cast.enable", "{}", 8000);
+        }
+
+        // the window only exists because DevTools needs a page to talk to. Chrome finds TVs only while that window is on the desktop (a window
+        // parked off screen finds none; a minimized one does), so it starts minimized and is hidden once the cast is running
+        public void HideWindow()
+        {
+            uint pid = (uint)Proc.Id;
+            EnumWindows(delegate (IntPtr h, IntPtr l)
+            {
+                uint p; GetWindowThreadProcessId(h, out p);
+                if (p == pid) ShowWindow(h, 0);
+                return true;
+            }, IntPtr.Zero);
+        }
+
+        void OnEvent(string method, Dictionary<string, object> p)
+        {
+            if (method == "Cast.sinksUpdated" && p != null && p.ContainsKey("sinks"))
+            {
+                var names = new List<string>();
+                string session = null;
+                bool seen = false;
+                foreach (object o in (System.Collections.IEnumerable)p["sinks"])
+                {
+                    var d = o as Dictionary<string, object>;
+                    if (d == null) continue;
+                    string n = d.ContainsKey("name") ? d["name"].ToString() : "";
+                    names.Add(n);
+                    if (string.Equals(n, sinkName, StringComparison.OrdinalIgnoreCase)) { seen = true; session = d.ContainsKey("session") && d["session"] != null ? d["session"].ToString() : null; }
+                }
+                lock (lk) { Sinks.Clear(); Sinks.AddRange(names); if (seen) SawSink = true; SinkSession = session; }
+                changed.Set();
+            }
+            else if (method == "Cast.issueUpdated" && p != null && p.ContainsKey("issueMessage")) { LastIssue = p["issueMessage"].ToString(); changed.Set(); }
+        }
+
+        public bool SinkVisible { get { lock (lk) return Sinks.Any(n => string.Equals(n, sinkName, StringComparison.OrdinalIgnoreCase)); } }
+
+        // Chrome's own discovery is slow and now and then misses a TV on its first try: switch it off and on again every few seconds
+        public bool WaitForSink(int ms, Func<bool> cancelled)
+        {
+            var sw = Stopwatch.StartNew();
+            int lastKick = 0;
+            while (sw.ElapsedMilliseconds < ms)
+            {
+                if (SinkVisible) return true;
+                if (cancelled()) return false;
+                if (Proc.HasExited || cdp.Closed) throw new CastFallback("Chrome closed.");
+                if (sw.ElapsedMilliseconds - lastKick > 8000)
+                {
+                    lastKick = (int)sw.ElapsedMilliseconds;
+                    try { cdp.Call("Cast.disable", "{}", 4000); cdp.Call("Cast.enable", "{}", 4000); } catch (CastFallback) { }
+                }
+                Thread.Sleep(150);
+            }
+            return SinkVisible;
+        }
+
+        public void StartMirroring()
+        {
+            cdp.Call("Cast.startDesktopMirroring", "{\"sinkName\":\"" + CastSession.Esc(sinkName) + "\"}", 15000);
+        }
+
+        public bool WaitForSession(int ms, Func<bool> cancelled)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < ms)
+            {
+                lock (lk) if (SinkSession != null) return true;
+                if (cancelled()) return false;
+                if (Proc.HasExited || cdp.Closed) throw new CastFallback("Chrome closed.");
+                Thread.Sleep(100);
+            }
+            return false;
+        }
+
+        public bool Alive { get { return Proc != null && !Proc.HasExited && !cdp.Closed; } }
+        public string Session { get { lock (lk) return SinkSession; } }
+
+        public void Stop()
+        {
+            try { if (cdp != null && !cdp.Closed && sinkName != null) { cdp.Call("Cast.stopCasting", "{\"sinkName\":\"" + CastSession.Esc(sinkName) + "\"}", 3000); Thread.Sleep(600); } } catch { }
+            try { if (cdp != null) cdp.Close(); } catch { }
+            Process p = Proc;
+            if (p != null)
+            {
+                try { if (!p.HasExited) { var k = Process.Start(new ProcessStartInfo("taskkill", "/F /T /PID " + p.Id) { CreateNoWindow = true, UseShellExecute = false }); k.WaitForExit(3000); } } catch { }
+                try { if (!p.HasExited) p.Kill(); } catch { }
+                try { p.WaitForExit(2000); } catch { }
+            }
+        }
+    }
+
+    static class CastPeek
+    {
+        // what the TV is running right now (display names), read over a second Cast connection; "" = nothing
+        public static string Apps(CastTv tv)
+        {
+            string result = null;
+            var done = new ManualResetEvent(false);
+            var link = new CastLink();
+            try
+            {
+                link.OnMessage = delegate (CastPb.Msg m)
+                {
+                    if (m.Ns != CastLink.NsRecv || !m.Json.Contains("RECEIVER_STATUS")) return;
+                    var names = new List<string>();
+                    foreach (Match x in Regex.Matches(m.Json, "\"displayName\":\"([^\"]*)\"")) names.Add(x.Groups[1].Value);
+                    result = string.Join(",", names.ToArray());
+                    done.Set();
+                };
+                link.Connect(tv.Host, tv.Port, 6000);
+                link.Send("receiver-0", CastLink.NsConn, "{\"type\":\"CONNECT\"}");
+                link.Send("receiver-0", CastLink.NsRecv, "{\"type\":\"GET_STATUS\",\"requestId\":" + link.NextId() + "}");
+                done.WaitOne(5000);
+            }
+            catch (Exception ex) { return "error " + ex.Message; }
+            finally { try { link.Close(); } catch { } }
+            return result ?? "no answer";
+        }
+    }
+
     // batteryfloat.exe --cast-test <result.txt> <TV name part> <seconds> file <video file>   |   ... live
     // A short cast of NEUTRAL content to one TV, for trying the pipeline on real hardware without touching the screen: the video file,
     // or a generated test pattern (ffmpeg lavfi) through the live path. Logs the TV's media status and stops after <seconds>. Never
@@ -6296,9 +6647,10 @@ namespace BatteryFloat
             {
                 string name = args[2].ToLowerInvariant();
                 int secs = Math.Max(3, Math.Min(60, int.Parse(args[3])));
-                bool live = args[4] == "live";
+                bool live = args[4] == "live", clock = args[4] == "clock";
                 string file = live ? null : (args.Length > 5 ? args[5] : null);
-                if (!live && (file == null || !File.Exists(file))) { L("no such file"); return 2; }
+                if (clock) file = null;
+                if (!live && !clock && (file == null || !File.Exists(file))) { L("no such file"); return 2; }
                 if (name.Contains("speaker")) { L("refusing a speaker"); return 2; }
                 var sc = new CastScanner();
                 sc.Start(8000);
@@ -6307,8 +6659,23 @@ namespace BatteryFloat
                 CastTv tv = sc.Shown().FirstOrDefault(x => x.Name.ToLowerInvariant().Contains(name));
                 if (tv == null) { L("TV not found among: " + string.Join(", ", sc.Shown().Select(x => x.Name).ToArray())); return 2; }
                 L("TV " + tv.Name + " " + tv.Model + " " + tv.Host);
-                CastSession s = new CastSession(tv, live ? CastWin.ForScreen() : CastTarget.ForFile(file)), s2 = null;
+                Process clockProc = null;
+                CastTarget tgt;
+                if (clock)
+                {
+                    // a throwaway Chrome window showing a clock page (title "cast clock test"): the only thing this test ever casts
+                    string chromeExe = ChromeMirror.Find();
+                    string page = args.Length > 5 ? args[5] : "";
+                    if (chromeExe == null || !File.Exists(page)) { L("need Chrome and the clock page"); return 2; }
+                    string prof2 = Path.Combine(Path.GetTempPath(), "bf-clock-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+                    clockProc = Process.Start(new ProcessStartInfo(chromeExe, "--user-data-dir=\"" + prof2 + "\" --no-first-run --no-default-browser-check --window-size=1280,720 \"file:///" + page.Replace('\\', '/') + "\"") { UseShellExecute = false });
+                    Thread.Sleep(3500);
+                    tgt = new CastTarget(); tgt.Screen = false; tgt.Title = "cast clock test"; tgt.App = "Chrome";
+                }
+                else tgt = live ? CastWin.ForScreen() : CastTarget.ForFile(file);
+                CastSession s = new CastSession(tv, tgt), s2 = null;
                 s2 = s;
+                if (clock) s.ChromeSource = "cast clock test";
                 if (live) s.TestVideo = "testsrc=size=1280x720:rate=30";
                 s.OnState = delegate (CastSession x, string st, string m) { L("STATE " + st + "  " + m); };
                 s.Trace = delegate (string j)
@@ -6322,9 +6689,10 @@ namespace BatteryFloat
                 s.Start();
                 var t0 = Stopwatch.StartNew();
                 while (s.State != "casting" && s.State != "error" && s.State != "stopped" && t0.ElapsedMilliseconds < 40000) Thread.Sleep(100);
-                L("reached " + s.State + " after " + t0.ElapsedMilliseconds + " ms  mode=" + s.FileMode + " why=" + s.FileWhy + " variant=" + s.Variant);
+                L("reached " + s.State + " after " + t0.ElapsedMilliseconds + " ms  engine=" + s.EngineUsed + " mode=" + s.FileMode + " why=" + s.FileWhy + " variant=" + s.Variant + " note=" + s.Note + " msg=" + s.Message);
                 if (s.State == "casting")
                 {
+                    L("TV is running: [" + CastPeek.Apps(tv) + "]");
                     var play = Stopwatch.StartNew();
                     while (play.ElapsedMilliseconds < secs * 1000L && s.State == "casting")
                     {
@@ -6336,7 +6704,10 @@ namespace BatteryFloat
                 if (s.Http != null) lock (s.Http.Log) foreach (string h in s.Http.Log.Take(25)) L("HTTP " + h);
                 s.Stop(true);
                 L("stopped: state=" + s.State + " " + s.Message);
+                Thread.Sleep(1500);
+                L("TV is running after the stop: [" + CastPeek.Apps(tv) + "]");
                 L("ffmpeg processes left: " + Process.GetProcessesByName("ffmpeg").Length);
+                if (clockProc != null) try { Process.Start(new ProcessStartInfo("taskkill", "/F /T /PID " + clockProc.Id) { CreateNoWindow = true, UseShellExecute = false }).WaitForExit(4000); } catch { }
             }
             catch (Exception ex) { L("EXCEPTION " + ex); }
             File.WriteAllText(args[1], log.ToString(), new UTF8Encoding(true));

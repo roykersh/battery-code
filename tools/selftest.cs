@@ -39,7 +39,8 @@ namespace BatteryFloat
             string outFile = args.Length > 0 ? args[0] : Path.Combine(Path.GetTempPath(), "batteryfloat-selftest.txt");
             bool live = args.Contains("--live");
             CastLink.LoopbackOnly = true;
-            string[] sections = { "protobuf", "mdns", "hub", "ffmpeg", "targets", "http", "ui", "session", "live" };
+            CastSession.Engine = "stream";   // the session tests must never start Chrome
+            string[] sections = { "protobuf", "mdns", "hub", "ffmpeg", "targets", "http", "ui", "session", "chrome", "live" };
             foreach (string sec in sections)
             {
                 try
@@ -52,6 +53,7 @@ namespace BatteryFloat
                     else if (sec == "http") HttpTests();
                     else if (sec == "ui") UiTests();
                     else if (sec == "session") SessionTests();
+                    else if (sec == "chrome") ChromeTests();
                     else if (sec == "live") { if (live) LiveTests(); else Skip("live checks", "pass --live to run them"); }
                 }
                 catch (Exception ex) { Ok(sec + " ran to the end", false, ex.GetType().Name + ": " + ex.Message + " " + ex.StackTrace); }
@@ -644,6 +646,118 @@ namespace BatteryFloat
             f.Kill();
             Ok("session: a missing ffmpeg says what to install", MissingFfmpegMessage());
         }
+
+        // ------------------------------------------------------------ Chrome's mirroring, against a fake DevTools server (no Chrome, no TV, no screen)
+
+        static string PyExe()
+        {
+            string py = Where("py.exe");
+            if (py != null)
+            {
+                try
+                {
+                    var psi = new ProcessStartInfo(py, "-3.13 -c \"import sys;print(sys.executable)\"");
+                    psi.UseShellExecute = false; psi.CreateNoWindow = true; psi.RedirectStandardOutput = true;
+                    using (Process p = Process.Start(psi)) { string o = p.StandardOutput.ReadToEnd().Trim(); p.WaitForExit(10000); if (File.Exists(o)) return o; }
+                }
+                catch { }
+            }
+            return Where("python.exe");
+        }
+
+        static string[] FakeLog(string dir) { try { return File.ReadAllLines(Path.Combine(dir, "fake-chrome.log")); } catch { return new string[0]; } }
+        static bool LogHas(string dir, string part) { return FakeLog(dir).Any(l => l.Contains(part)); }
+
+        static void ChromeTests()
+        {
+            string py = PyExe();
+            string cmd = Path.GetFullPath(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "..", "tools", "cast_fake_chrome.cmd"));
+            if (py == null || !File.Exists(cmd)) { Skip("chrome engine against the fake DevTools server", "need Python 3 (run tools\\test.cmd)"); return; }
+            string root = Path.Combine(Path.GetTempPath(), "bf-chrome-" + Guid.NewGuid().ToString("N").Substring(0, 8));
+            Directory.CreateDirectory(root);
+            Environment.SetEnvironmentVariable("FAKE_CHROME_PY", py);
+            string saved = CastSession.Engine;
+            CastSession.Engine = "auto";
+            try
+            {
+                var tv = new CastTv(); tv.Id = "fake"; tv.Name = "Fake TV"; tv.Host = "127.0.0.1"; tv.Port = 9; tv.Caps = 5;
+                Func<string, string> newDir = delegate (string n) { string d = Path.Combine(root, n); Directory.CreateDirectory(d); Environment.SetEnvironmentVariable("FAKE_CHROME_OUT", d); return d; };
+                Environment.SetEnvironmentVariable("FAKE_CHROME_SINK", "Fake TV");
+                Environment.SetEnvironmentVariable("FAKE_CHROME_SHOW_AFTER", "0.4");
+                Environment.SetEnvironmentVariable("FAKE_CHROME_ONLY_ATTEMPT", "0");
+
+                // 1. the screen
+                string d1 = newDir("screen");
+                var s = new CastSession(tv, CastWin.ForScreen());
+                s.ChromeExe = cmd; s.ChromeSource = "Entire screen"; s.ChromeProfile = Path.Combine(d1, "profile"); s.Ffmpeg = Path.Combine(d1, "no-ffmpeg.exe");
+                s.Start();
+                Ok("chrome: the screen is cast through Chrome ('casting', engine chrome, no ffmpeg involved)", WaitState(s, "casting", 40000) && s.EngineUsed == "chrome", s.State + " " + s.Message + " " + s.Note);
+                string args = FakeLog(d1).FirstOrDefault(l => l.StartsWith("ARGS")) ?? "";
+                Ok("chrome: a dedicated profile, DevTools port, minimized, and the picker answered by --auto-select-desktop-capture-source",
+                    args.Contains("--user-data-dir=" + Path.Combine(d1, "profile")) && args.Contains("--remote-debugging-port=") && args.Contains("--start-minimized") && args.Contains("--lang=en-US")
+                    && args.Contains("--auto-select-desktop-capture-source=Entire screen"), args);
+                Ok("chrome: Cast.enable, then Cast.startDesktopMirroring for the TV by name", LogHas(d1, "CMD Cast.enable") && LogHas(d1, "CMD Cast.startDesktopMirroring {\"sinkName\": \"Fake TV\"}"), string.Join(" | ", FakeLog(d1)));
+                s.Stop(true);
+                Ok("chrome: Stop sends Cast.stopCasting and Chrome is gone", s.State == "stopped" && LogHas(d1, "CMD Cast.stopCasting {\"sinkName\": \"Fake TV\"}") && WaitLog(d1, "WS-CLOSE", 5000), s.State + " " + string.Join(" | ", FakeLog(d1)));
+
+                // 2. a window: the picker is answered with its title
+                string d2 = newDir("window");
+                var wt = new CastTarget(); wt.Screen = false; wt.Title = "Holiday video - YouTube - Google Chrome"; wt.App = "Google Chrome";
+                s = new CastSession(tv, wt);
+                s.ChromeExe = cmd; s.ChromeProfile = Path.Combine(d2, "profile"); s.Ffmpeg = Path.Combine(d2, "no-ffmpeg.exe");
+                s.Start();
+                bool ok2 = WaitState(s, "casting", 40000);
+                string a2 = FakeLog(d2).FirstOrDefault(l => l.StartsWith("ARGS")) ?? "";
+                s.Stop(true);
+                Ok("chrome: a window is picked by its title", ok2 && a2.Contains("--auto-select-desktop-capture-source=Holiday video - YouTube - Google Chrome"), a2);
+
+                // 3. Chrome's discovery misses the TV on its first start: a fresh Chrome finds it
+                string d3 = newDir("retry");
+                Environment.SetEnvironmentVariable("FAKE_CHROME_ONLY_ATTEMPT", "2");
+                s = new CastSession(tv, CastWin.ForScreen());
+                s.ChromeExe = cmd; s.ChromeSource = "Entire screen"; s.ChromeProfile = Path.Combine(d3, "profile"); s.ChromeWaitMs = 2500; s.Ffmpeg = Path.Combine(d3, "no-ffmpeg.exe");
+                s.Start();
+                bool ok3 = WaitState(s, "casting", 40000);
+                string att = File.Exists(Path.Combine(d3, "attempts.txt")) ? File.ReadAllText(Path.Combine(d3, "attempts.txt")) : "?";
+                s.Stop(true);
+                Ok("chrome: when Chrome does not list the TV, it is started again and the second start casts", ok3 && att == "2" && s.EngineUsed == "chrome", att + " " + s.State + " " + s.Message);
+
+                // 4. it never lists the TV: three starts, then the ffmpeg stream (here a missing ffmpeg, so an error that names both)
+                string d4 = newDir("never");
+                Environment.SetEnvironmentVariable("FAKE_CHROME_SHOW_AFTER", "-1");
+                s = new CastSession(tv, CastWin.ForScreen());
+                s.ChromeExe = cmd; s.ChromeSource = "Entire screen"; s.ChromeProfile = Path.Combine(d4, "profile"); s.ChromeWaitMs = 1500; s.Ffmpeg = Path.Combine(d4, "no-ffmpeg.exe");
+                s.Start();
+                bool ok4 = WaitState(s, "error", 60000);
+                string att4 = File.Exists(Path.Combine(d4, "attempts.txt")) ? File.ReadAllText(Path.Combine(d4, "attempts.txt")) : "?";
+                Ok("chrome: three starts that never list the TV fall back to the stream (and say why)", ok4 && att4 == "3" && s.Note.Contains("did not find") && s.EngineUsed == "stream", att4 + " " + s.State + " " + s.Message + " / " + s.Note);
+
+                // 5. Chrome closing under a cast ends it
+                string d5 = newDir("died");
+                Environment.SetEnvironmentVariable("FAKE_CHROME_SHOW_AFTER", "0.3");
+                Environment.SetEnvironmentVariable("FAKE_CHROME_ONLY_ATTEMPT", "0");
+                s = new CastSession(tv, CastWin.ForScreen());
+                s.ChromeExe = cmd; s.ChromeSource = "Entire screen"; s.ChromeProfile = Path.Combine(d5, "profile"); s.Ffmpeg = Path.Combine(d5, "no-ffmpeg.exe");
+                s.Start();
+                WaitState(s, "casting", 40000);
+                KillFakeChrome(d5);
+                Ok("chrome: Chrome dying while casting ends the cast with a message", WaitState(s, "error", 15000) && s.Message.Contains("Chrome"), s.State + " " + s.Message);
+                // the engine setting
+                var cfgS = Settings.Parse(new[] { "cast_engine=stream" });
+                Ok("settings: cast_engine=stream / default", cfgS.CastEngine == "stream" && Settings.Parse(new string[0]).CastEngine == "auto");
+            }
+            finally
+            {
+                CastSession.Engine = saved;
+                foreach (string v in new[] { "FAKE_CHROME_PY", "FAKE_CHROME_OUT", "FAKE_CHROME_SINK", "FAKE_CHROME_SHOW_AFTER", "FAKE_CHROME_ONLY_ATTEMPT" }) Environment.SetEnvironmentVariable(v, null);
+                for (int i = 0; i < 5; i++) { try { Directory.Delete(root, true); break; } catch { Thread.Sleep(300); } }
+            }
+        }
+
+        static bool WaitLog(string dir, string part, int ms) { var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { if (LogHas(dir, part)) return true; Thread.Sleep(100); } return false; }
+
+        // the fake Chrome of one test dir exits when this file appears
+        static void KillFakeChrome(string dir) { File.WriteAllText(Path.Combine(dir, "die.txt"), "x"); }
 
         static bool MakeMedia(string ffmpeg, string args)
         {
