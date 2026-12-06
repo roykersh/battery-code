@@ -18,6 +18,8 @@
 // batteryfloat.exe --pinned   stay open (for screenshots / testing)
 // batteryfloat.exe --demo D   render the showcase GIF frames (made-up devices) into folder D
 // batteryfloat.exe --check-login F   read-only check of the Claude login splice (never prints a token)
+// batteryfloat.exe --discover F      list the Cast TVs on the network into file F (mDNS question only, no device is contacted)
+// batteryfloat.exe --cast-demo D     PNGs of the Cast button and panel with made-up TVs into folder D
 // The running app rewrites %LOCALAPPDATA%\BatteryFloat\live-status.txt every 30 s (right-click > Diagnostics opens it).
 
 using System;
@@ -841,6 +843,7 @@ namespace BatteryFloat
     class Settings
     {
         public bool Autostart = true, HideFullscreen = true;
+        public bool Cast = true;   // cast=off in settings.ini hides the Cast button
         // keep awake: the lid-close values saved before it was switched on, restored when it goes off (or on the next start)
         public bool RestorePending;
         public string LidScheme = "";
@@ -853,11 +856,16 @@ namespace BatteryFloat
 
         public static Settings Load()
         {
+            try { return File.Exists(FilePath) ? Parse(File.ReadAllLines(FilePath)) : new Settings(); }
+            catch { return new Settings(); }
+        }
+
+        public static Settings Parse(string[] lines)
+        {
             var s = new Settings();
             try
             {
-                if (!File.Exists(FilePath)) return s;
-                foreach (string line in File.ReadAllLines(FilePath))
+                foreach (string line in lines)
                 {
                     int i = line.IndexOf('=');
                     if (i < 0) continue;
@@ -865,6 +873,7 @@ namespace BatteryFloat
                     int n;
                     if (k == "autostart") s.Autostart = v != "0";
                     else if (k == "hidefullscreen") s.HideFullscreen = v != "0";
+                    else if (k == "cast") s.Cast = !(v == "off" || v == "0" || v == "false" || v == "no");
                     else if (k == "restore_pending") s.RestorePending = v == "1";
                     else if (k == "lid_scheme") s.LidScheme = v;
                     else if (k == "lid_ac" && int.TryParse(v, out n)) s.LidAc = n;
@@ -885,6 +894,7 @@ namespace BatteryFloat
                 var sb = new StringBuilder();
                 sb.Append("autostart=").Append(Autostart ? 1 : 0).Append("\r\n");
                 sb.Append("hidefullscreen=").Append(HideFullscreen ? 1 : 0).Append("\r\n");
+                sb.Append("cast=").Append(Cast ? "on" : "off").Append("\r\n");
                 sb.Append("restore_pending=").Append(RestorePending ? 1 : 0).Append("\r\n");
                 sb.Append("lid_scheme=").Append(LidScheme).Append("\r\n");
                 sb.Append("lid_ac=").Append(LidAc).Append("\r\n");
@@ -2091,7 +2101,7 @@ namespace BatteryFloat
         static readonly Color cRed = Color.FromArgb(255, 69, 58);
         static readonly Color cBlue = Color.FromArgb(64, 156, 255);
 
-        readonly Settings cfg;
+        Settings cfg;
         readonly bool pinned;
         readonly AppleScanner apple = new AppleScanner();
         volatile Snapshot snap;
@@ -2229,8 +2239,25 @@ namespace BatteryFloat
         System.Threading.Timer syncDebounce;
         FileSystemWatcher credWatch, confWatch;
 
+        // ---- cast
+        const float CastW = 96, CastHeadH = 26, CastRowH = 40, CastWinH = 30, CastMsgH = 22, CastFullW = 92, CastAppW = 156;
+        static readonly int OwnPid = Process.GetCurrentProcess().Id;
+        bool castPanel;
+        string castMode = "list";                  // "list" (the TVs) or "windows" (pick the window that goes to castPick)
+        CastTv castPick;
+        readonly CastScanner castScan = new CastScanner();
+        List<CastTv> castTvs = new List<CastTv>();
+        List<CastWin.Win> castWins = new List<CastWin.Win>();
+        CastSession castSess;
+        string castState = "", castTvName = "", castFfmpeg;
+        IntPtr castFg, castRawFg;                  // the last real app that had focus, and the raw foreground window last looked at
+        string castFgApp = "";
+        bool full;                                 // --cast-demo and the self-test: the whole bar drawn offscreen with made-up data
+        bool CastOn { get { return cfg == null || cfg.Cast; } }
+
         void Post(Action a)
         {
+            if (full) { lock (hits) a(); return; }   // offscreen: no message loop, so run it here
             try { if (IsHandleCreated && !IsDisposed) BeginInvoke(a); } catch { }
         }
 
@@ -2573,7 +2600,7 @@ namespace BatteryFloat
         // ---- layout + drawing of the new rows
 
         float DevW() { return items.Count * SegW * s; }
-        float CtlW() { return (AwakeW + (slots.Count > 0 ? AccW : 0) + targets.Count * TgtW) * s; }
+        float CtlW() { return (AwakeW + (CastOn ? CastW : 0) + (slots.Count > 0 ? AccW : 0) + targets.Count * TgtW) * s; }
         int ShelfShown() { return Math.Min(shelf.Count, ShelfMax); }
         float ShelfW() { return (ShelfShown() * ChipW + (shelf.Count > ShelfMax ? 64 : 0)) * s; }
 
@@ -2651,8 +2678,10 @@ namespace BatteryFloat
             if (slots.Count > 0) { DrawPicker(g, x, y, a); x += AccW * s; VLine(g, x, y, CtlH * s, a); }
             DrawAwake(g, x, y, a);
             x += AwakeW * s;
+            if (CastOn) { VLine(g, x, y, CtlH * s, a); DrawCast(g, x, y, a); x += CastW * s; }
             foreach (Target t in targets) { VLine(g, x, y, CtlH * s, a); DrawTarget(g, t, x, y, a); x += TgtW * s; }
             y += CtlH * s;
+            if (castPanel) y = DrawCastPanel(g, ox, y, a);
             if (shelf.Count > 0)
             {
                 HLine(g, ox + PadX * s, y, inner, a);
@@ -2931,6 +2960,229 @@ namespace BatteryFloat
             AddHit(r, id, tip, delegate { OpenPicker(r); });
         }
 
+        // ---- cast: the button in the controls row, and the panel under it
+
+        void TrackForeground()
+        {
+            if (!CastOn || full) return;
+            IntPtr h = CastWin.RawForeground();
+            if (h == castRawFg) return;
+            castRawFg = h;
+            if (CastWin.Usable(h, OwnPid)) castFg = h;   // our own windows and the shell never replace it
+        }
+
+        void RefreshFgLabel()
+        {
+            if (full) return;
+            if (castFg != IntPtr.Zero && CastWin.Usable(castFg, OwnPid)) castFgApp = CastWin.AppName(castFg);
+            else { castFg = IntPtr.Zero; castFgApp = ""; }
+        }
+
+        bool CastNeedsFfmpeg() { return castMode == "list" && castFfmpeg == null; }
+
+        int CastRows() { return castMode == "windows" ? Math.Max(1, Math.Min(castWins.Count, 7)) : Math.Max(1, castTvs.Count); }
+
+        float CastPanelH()
+        {
+            if (!castPanel) return 0;
+            return (CastHeadH + (CastNeedsFfmpeg() ? CastMsgH : 0) + CastRows() * (castMode == "windows" ? CastWinH : CastRowH) + 6) * s;
+        }
+
+        void OpenCast()
+        {
+            castPanel = true; castMode = "list"; castPick = null;
+            RefreshFgLabel();
+            if (!full)
+            {
+                castFfmpeg = CastFfmpeg.Find();
+                castTvs = castScan.Shown();
+                castScan.OnChange = delegate { Post(delegate { castTvs = castScan.Shown(); if (castPanel) { Relayout(); Render(); } }); };
+                castScan.Start(7000, true);   // looks on a worker thread, and only now: not at start-up
+            }
+            Relayout(); Render();
+        }
+
+        void CloseCast()
+        {
+            castPanel = false; castMode = "list"; castScan.Stop();
+            Relayout(); Render();
+        }
+
+        void CastScreen(CastTv tv) { StartCast(tv, CastWin.ForScreen()); }
+
+        // click 2, "This app": the window that had focus before the bar was shown; with none, a list to choose from
+        void CastApp(CastTv tv)
+        {
+            RefreshFgLabel();
+            if (castFgApp.Length > 0) { StartCast(tv, full ? DemoWindow() : CastWin.ForWindow(castFg)); return; }
+            castPick = tv; castMode = "windows";
+            castWins = full ? DemoWindows() : CastWin.List(OwnPid);
+            Relayout(); Render();
+        }
+
+        void StartCast(CastTv tv, CastTarget target)
+        {
+            if (castSess != null) castSess.Stop(false);
+            var sess = new CastSession(tv, target);
+            sess.OnState = delegate (CastSession x, string state, string msg) { Post(delegate { OnCastState(x, state, msg); }); };
+            castSess = sess; castState = "connecting"; castTvName = tv.Name;
+            CaptureShield();
+            castPanel = false; castMode = "list"; castScan.Stop();
+            Relayout(); Render();
+            sess.Start();
+        }
+
+        void OnCastState(CastSession sess, string state, string msg)
+        {
+            if (sess != castSess) return;   // an old session finishing
+            if (state == "casting")
+            {
+                castState = "casting";
+                Notice("Casting " + (sess.Target.Screen ? "the screen" : sess.Target.Label) + " to " + sess.Tv.Name + (sess.AudioIncluded ? "" : " (no sound)"));
+            }
+            else if (state == "stopped" || state == "error")
+            {
+                castState = ""; castSess = null;
+                CaptureShield();
+                Notice(state == "error" ? "Cast failed: " + msg : msg);
+                Peek();   // the bar may be closed: show why the TV went dark
+            }
+            Render();
+        }
+
+        void StopCast()
+        {
+            CastSession sess = castSess;
+            castSess = null; castState = "";
+            CaptureShield();
+            if (sess != null) sess.Stop(false);
+            Notice("Cast stopped");
+        }
+
+        void CaptureShield() { if (IsHandleCreated && !full) CastWin.HideFromCapture(Handle, castState != ""); }
+
+        void ClickCast()
+        {
+            if (castState != "") StopCast();
+            else if (castPanel) CloseCast();
+            else OpenCast();
+        }
+
+        static void DrawCastIcon(Graphics g, float cx, float cy, Color c, float a)
+        {
+            float w = 21, h = 15, x = cx - w / 2f, y = cy - h / 2f;
+            using (var p = new Pen(A(c, a), 1.7f))
+            {
+                p.LineJoin = LineJoin.Round; p.StartCap = LineCap.Round; p.EndCap = LineCap.Round;
+                g.DrawLines(p, new[] { new PointF(x, y + 4.5f), new PointF(x, y), new PointF(x + w, y), new PointF(x + w, y + h), new PointF(x + 9, y + h) });
+                for (int i = 1; i <= 2; i++) g.DrawArc(p, x - i * 4.6f, y + h - i * 4.6f, i * 9.2f, i * 9.2f, 270, 90);
+            }
+            using (var b = new SolidBrush(A(c, a))) g.FillEllipse(b, x - 1.6f, y + h - 1.6f, 3.2f, 3.2f);
+        }
+
+        static void DrawTvIcon(Graphics g, float x, float y, float w, float h, Color c, float a)
+        {
+            using (var p = new Pen(A(c, a), 1.5f))
+            {
+                p.LineJoin = LineJoin.Round; p.StartCap = LineCap.Round; p.EndCap = LineCap.Round;
+                g.DrawRectangle(p, x, y, w, h - 3);
+                g.DrawLine(p, x + w * 0.3f, y + h - 0.5f, x + w * 0.7f, y + h - 0.5f);
+            }
+        }
+
+        void DrawCast(Graphics g, float x, float y, float a)
+        {
+            const string id = "cast";
+            bool on = castState == "casting", busy = castState == "connecting";
+            var r = new RectangleF(x + 4 * s, y + 4 * s, CastW * s - 8 * s, CtlH * s - 8 * s);
+            if (on) FillRound(g, r, A(Color.FromArgb(54, cBlue), a));
+            else if (busy) FillRound(g, r, A(Color.FromArgb(48, cAmber), a));
+            else if (hoverId == id || castPanel) FillRound(g, r, A(Color.FromArgb(34, 255, 255, 255), a));
+            Color ic = on ? cBlue : (busy ? cAmber : cGlyph);
+            DrawCastIcon(g, x + CastW * s / 2f, y + 16 * s, ic, a);
+            DrawText(g, on ? "Stop cast" : (busy ? "Connecting" : "Cast"), fName, on ? cBlue : (busy ? cAmber : cName), a, new RectangleF(x, y + 27 * s, CastW * s, 17 * s), sfCenter);
+            DrawText(g, on || busy ? castTvName : "to a TV", fDetail, on ? cBlue : (busy ? cAmber : cDetail), a, new RectangleF(x + 4 * s, y + 42 * s, CastW * s - 8 * s, 14 * s), sfCenter);
+            string tip = on ? "Stop cast - " + castTvName
+                : (busy ? "Connecting to " + castTvName + ". Click to cancel."
+                : (castPanel ? "Close the TV list" : "Cast to a TV on your Wi-Fi: pick one, then Full screen or one app"));
+            AddHit(r, id, tip, delegate { ClickCast(); });
+        }
+
+        void DrawBtn(Graphics g, RectangleF r, string text, string id, string tip, bool enabled, float a, Action click)
+        {
+            Color fill = !enabled ? Color.FromArgb(255, 24, 24, 28) : (hoverId == id ? Color.FromArgb(255, 64, 64, 76) : Color.FromArgb(255, 36, 36, 42));
+            FillRound(g, r, A(fill, a));
+            DrawText(g, text, fName, enabled ? cText : cDim, a, r, sfCenter);
+            if (enabled) AddHit(r, id, tip, click);
+        }
+
+        float DrawCastPanel(Graphics g, float ox, float y, float a)
+        {
+            float inner = We - PadX * s * 2, x0 = ox + PadX * s;
+            HLine(g, x0, y, inner, a);
+            bool win = castMode == "windows";
+            StringFormat near = Near();
+            DrawText(g, win ? "Which window goes to " + castPick.Name + "?" : "Cast to a TV", fName, cText, a, new RectangleF(x0 + 12 * s, y, inner - 110 * s, CastHeadH * s), near);
+            if (win)
+                DrawBtn(g, new RectangleF(x0 + inner - 74 * s, y + 3 * s, 64 * s, 20 * s), "Back", "cast:back", "Back to the list of TVs", true, a, delegate { castMode = "list"; Relayout(); Render(); });
+            else
+            {
+                bool scanning = castScan.Scanning && !full;
+                DrawBtn(g, new RectangleF(x0 + inner - 94 * s, y + 3 * s, 84 * s, 20 * s), scanning ? "Looking..." : "Rescan", "cast:rescan", "Ask the network for TVs again", !scanning, a,
+                    delegate { if (!full) castScan.Start(7000, true); Relayout(); Render(); });
+            }
+            y += CastHeadH * s;
+            if (CastNeedsFfmpeg())
+            {
+                DrawText(g, "Cast needs ffmpeg: winget install Gyan.FFmpeg", fDetail, cAmber, a, new RectangleF(x0, y, inner, CastMsgH * s), sfCenter);
+                y += CastMsgH * s;
+            }
+            if (win)
+            {
+                if (castWins.Count == 0)
+                    DrawText(g, "No windows to cast", fDetail, cDetail, a, new RectangleF(x0, y, inner, CastWinH * s), sfCenter);
+                for (int i = 0; i < Math.Min(castWins.Count, 7); i++)
+                {
+                    CastWin.Win w = castWins[i];
+                    var row = new RectangleF(x0 + 6 * s, y + 2 * s, inner - 12 * s, CastWinH * s - 4 * s);
+                    string id = "win:" + w.Hwnd.ToInt64();
+                    if (hoverId == id) FillRound(g, row, A(Color.FromArgb(34, 255, 255, 255), a));
+                    DrawText(g, w.App, fName, cText, a, new RectangleF(row.X + 8 * s, row.Y, 150 * s, row.Height), near);
+                    DrawText(g, CastWin.Shorten(w.Title, 60), fDetail, cDetail, a, new RectangleF(row.X + 162 * s, row.Y, row.Width - 170 * s, row.Height), near);
+                    CastWin.Win wc = w; CastTv tv = castPick;
+                    AddHit(row, id, "Cast " + w.App + " to " + castPick.Name, delegate { StartCast(tv, full ? DemoWindow() : CastWin.ForWindow(wc.Hwnd)); });
+                    y += CastWinH * s;
+                }
+                if (castWins.Count == 0) y += CastWinH * s;
+            }
+            else if (castTvs.Count == 0)
+            {
+                DrawText(g, castScan.Scanning && !full ? "Looking for TVs..." : "No TVs found - same Wi-Fi?", fName, cDetail, a, new RectangleF(x0, y, inner, CastRowH * s), sfCenter);
+                y += CastRowH * s;
+            }
+            else
+            {
+                bool ok = castFfmpeg != null;
+                string appText = castFgApp.Length > 0 ? "This app: " + castFgApp : "Choose window...";
+                for (int i = 0; i < castTvs.Count; i++)
+                {
+                    CastTv tv = castTvs[i];
+                    float bh = 26 * s, by = y + (CastRowH * s - bh) / 2f;
+                    var appR = new RectangleF(x0 + inner - (10 + CastAppW) * s, by, CastAppW * s, bh);
+                    var fullR = new RectangleF(appR.X - (8 + CastFullW) * s, by, CastFullW * s, bh);
+                    if (i > 0) HLine(g, x0 + 10 * s, y, inner - 20 * s, a * 0.5f);
+                    DrawTvIcon(g, x0 + 14 * s, y + (CastRowH * s - 14 * s) / 2f, 20 * s, 14 * s, cGlyph, a);
+                    float nw = fullR.X - (x0 + 44 * s) - 6 * s;
+                    DrawText(g, tv.Name, fName, cText, a, new RectangleF(x0 + 44 * s, y + 4 * s, nw, 18 * s), near);
+                    DrawText(g, tv.Model, fDetail, cDetail, a, new RectangleF(x0 + 44 * s, y + 21 * s, nw, 15 * s), near);
+                    DrawBtn(g, fullR, "Full screen", "tv:" + tv.Id + ":screen", "Cast the whole screen to " + tv.Name, ok, a, delegate { CastScreen(tv); });
+                    DrawBtn(g, appR, appText, "tv:" + tv.Id + ":app", castFgApp.Length > 0 ? "Cast just " + castFgApp + " to " + tv.Name : "Pick a window to cast to " + tv.Name, ok, a, delegate { CastApp(tv); });
+                    y += CastRowH * s;
+                }
+            }
+            return y + 6 * s;
+        }
+
         List<Item> DemoDevices()
         {
             return new List<Item> {
@@ -2973,7 +3225,7 @@ namespace BatteryFloat
         void Relayout()
         {
             Re = Radius * s;
-            if (demo)
+            if (demo && !full)
             {
                 int n = Math.Max(1, items.Count);
                 We = PadX * s * 2 + n * SegW * s;
@@ -2982,8 +3234,9 @@ namespace BatteryFloat
             }
             // device row (only with devices), controls row, shelf row (only with files), hint line
             float inner = Math.Max(Math.Max(DevW(), CtlW()), Math.Max(ShelfW(), 380 * s));
+            if (castPanel) inner = Math.Max(inner, 500 * s);
             We = PadX * s * 2 + inner;
-            He = PadTop * s + (items.Count > 0 ? SegH * s : 0) + CtlH * s + (shelf.Count > 0 ? ShelfH * s : 0) + HintH * s + PadBottom * s;
+            He = PadTop * s + (items.Count > 0 ? SegH * s : 0) + CtlH * s + CastPanelH() + (shelf.Count > 0 ? ShelfH * s : 0) + HintH * s + PadBottom * s;
         }
 
         // ---------------- data
@@ -3215,7 +3468,9 @@ namespace BatteryFloat
 
         void OnPoll()
         {
-            if (!Visible || pinned) return;
+            if (!Visible) return;
+            TrackForeground();
+            if (pinned) return;
             POINT c;
             if (!Native.GetCursorPos(out c)) return;
             long now = clock.ElapsedMilliseconds;
@@ -3268,7 +3523,11 @@ namespace BatteryFloat
                 if ((DateTime.Now - lastTargets).TotalSeconds > 20) RefreshTargets();
                 if ((DateTime.Now - lastAcctPoll).TotalMinutes > 2) StartAccountPoll();
             }
-            else { hoverId = null; peekUntil = -1; }
+            else
+            {
+                hoverId = null; peekUntil = -1;
+                if (castPanel) { castPanel = false; castMode = "list"; castScan.Stop(); Relayout(); }
+            }
             lastMs = clock.ElapsedMilliseconds;
             anim.Start();
         }
@@ -3434,9 +3693,9 @@ namespace BatteryFloat
         {
             float sw = SegW * s;
             hits.Clear();
-            float dx = demo ? 0 : (We - PadX * s * 2 - DevW()) / 2f;
+            float dx = demo && !full ? 0 : (We - PadX * s * 2 - DevW()) / 2f;
             float top = PadTop * s;
-            if (!demo)
+            if (!demo || full)
             {
                 top = DrawControls(g, ox, top, alpha);   // controls on top; devices (only when connected) below
                 if (items.Count > 0) HLine(g, ox + PadX * s, top, We - PadX * s * 2, alpha);
@@ -3531,6 +3790,127 @@ namespace BatteryFloat
             MakeFonts();
             BuildMenu();
             BuildPicker();
+        }
+
+        // ---- made-up data for --cast-demo and the self-test (nothing here touches the network, ffmpeg or real windows)
+
+        public static List<CastTv> DemoTvs()
+        {
+            var l = new List<CastTv>();
+            string[,] d = { { "demo1", "Living Room TV", "Chromecast with Google TV" }, { "demo2", "Bedroom TV", "BRAVIA 4K" }, { "demo3", "Office Monitor", "Chromecast" } };
+            for (int i = 0; i < 3; i++) { var t = new CastTv(); t.Id = d[i, 0]; t.Name = d[i, 1]; t.Model = d[i, 2]; t.Host = "192.0.2." + (10 + i); t.Caps = 5; l.Add(t); }
+            return l;
+        }
+
+        CastTarget DemoWindow() { var t = new CastTarget(); t.Screen = false; t.App = castFgApp.Length > 0 ? castFgApp : "Notes"; t.Title = "Demo window"; return t; }
+
+        List<CastWin.Win> DemoWindows()
+        {
+            var l = new List<CastWin.Win>();
+            string[,] d = { { "Google Chrome", "Lecture 4 - YouTube - Google Chrome" }, { "Notepad", "notes.txt - Notepad" }, { "Windows Explorer", "Downloads" }, { "Claude", "Claude" } };
+            for (int i = 0; i < 4; i++) { var w = new CastWin.Win(); w.Hwnd = new IntPtr(100 + i); w.App = d[i, 0]; w.Title = d[i, 1]; l.Add(w); }
+            return l;
+        }
+
+        // the whole bar (controls row included) drawn without a window
+        Island(float scale, bool fullBar) : this(scale)
+        {
+            full = fullBar;
+            targets = new List<Target> {
+                new Target { Name = "office-pc", Label = "Office PC", Os = "windows", Online = true },
+                new Target { Name = "pixel", Label = "Phone", Os = "android", Online = true } };
+            var sl = new Slot { Label = "Max", Email = "me@example.com", OrgName = "Personal", Acct = "demo-acct", Org = "demo-org", U5 = 38, U7 = 21, UsageAt = DateTime.Now, R5 = DateTime.Now.AddHours(2.2), R7 = DateTime.Now.AddDays(3) };
+            Accounts.LiveAcct = "demo-acct"; Accounts.LiveOrg = "demo-org";
+            slots = new List<Slot> { sl };
+            castFfmpeg = "ffmpeg.exe";
+            SetDemoItems(new List<Item> { Bat("AirPods Pro", G_HEADPHONE, 70, "L 70  R 80  Case 40", false), Drv("SanDisk Ultra (E:)", 41, 58) });
+        }
+
+        internal static Island ForCast(float scale) { return new Island(scale, true); }
+        // the real constructor, never shown: the self-test's --live run opens the real panel against the real network
+        internal static Island ForReal() { return new Island(new Settings(), true); }
+        internal void OpenCastReal(int waitMs)
+        {
+            OpenCast();
+            var sw = Stopwatch.StartNew();
+            while (castScan.Scanning && sw.ElapsedMilliseconds < waitMs) Thread.Sleep(100);
+            castTvs = castScan.Shown();
+            Relayout();
+        }
+        internal int TvCount { get { return castTvs.Count; } }
+        internal Bitmap Shot() { open = true; prog = 1f; Relayout(); lock (hits) return RenderBitmap(); }
+        internal bool ClickHit(string id) { Hit h; lock (hits) h = hits.FirstOrDefault(x => x.Id == id); if (h == null || h.Click == null) return false; h.Click(); return true; }
+        internal List<string> HitIds() { lock (hits) return hits.Select(x => x.Id).ToList(); }
+        internal void SetCastEnabled(bool on) { cfg = new Settings(); cfg.Cast = on; Relayout(); }
+        internal void SetCast(List<CastTv> tvs, string ffmpeg, string fgApp) { castTvs = tvs; castFfmpeg = ffmpeg; castFgApp = fgApp ?? ""; Relayout(); }
+        internal string CastStateName { get { return castState; } }
+        internal string CastMode { get { return castMode; } }
+        internal bool PanelOpen { get { return castPanel; } }
+        internal string NoticeText { get { return notice; } }
+        internal string HintForTest(string hover) { hoverId = hover; string h = HintText(); hoverId = null; return h; }
+        internal float BarWidth { get { return We; } }
+        internal bool CastButtonShown { get { return CastOn; } }
+
+        // batteryfloat.exe --cast-demo <folder>: PNGs of the Cast button and its panel with made-up TVs (no network, no ffmpeg)
+        public static int CastDemo(string dir)
+        {
+            Directory.CreateDirectory(dir);
+            foreach (string old in Directory.GetFiles(dir, "cast-*.png")) File.Delete(old);
+            CastSession.Demo = true;
+            float sc = 1.25f;
+            Island isl = ForCast(sc);
+            List<CastTv> tvs = DemoTvs();
+            Action<string, string> save = delegate (string name, string caption)
+            {
+                int W = (int)(980 * sc), H = (int)((isl.He / sc + 70) * sc), bezel = (int)(26 * sc);
+                using (var canvas = new Bitmap(W, H, PixelFormat.Format32bppArgb))
+                using (Graphics g = Graphics.FromImage(canvas))
+                {
+                    g.SmoothingMode = SmoothingMode.AntiAlias;
+                    g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                    using (var wall = new LinearGradientBrush(new Rectangle(0, bezel, W, H - bezel), Color.FromArgb(38, 52, 92), Color.FromArgb(70, 40, 88), 20f))
+                        g.FillRectangle(wall, 0, bezel, W, H - bezel);
+                    using (var bz = new SolidBrush(Color.FromArgb(10, 10, 11))) g.FillRectangle(bz, 0, 0, W, bezel);
+                    using (Bitmap w = isl.Shot()) g.DrawImage(w, (W - w.Width) / 2, bezel);
+                    using (var cb = new SolidBrush(Color.FromArgb(225, 230, 240)))
+                    using (var f = new Font("Segoe UI", 13f * sc, FontStyle.Regular, GraphicsUnit.Pixel))
+                    {
+                        var sf = new StringFormat(); sf.Alignment = StringAlignment.Center; sf.LineAlignment = StringAlignment.Center;
+                        g.DrawString(caption, f, cb, new RectangleF(0, H - 34 * sc, W, 30 * sc), sf);
+                    }
+                    canvas.Save(Path.Combine(dir, name), ImageFormat.Png);
+                }
+            };
+            isl.SetCast(tvs, "ffmpeg.exe", "Google Chrome");
+            isl.Shot();
+            save("cast-1-button.png", "Click 1: the Cast button sits in the top row, next to Keep awake and the Taildrop devices");
+            isl.ClickHit("cast");
+            isl.Shot();
+            save("cast-2-panel.png", "Click 2: Full screen, or just the app you were in (Google Chrome here) - one button on the TV's row");
+            isl.SetCast(tvs, "ffmpeg.exe", "");
+            isl.Shot();
+            isl.ClickHit("tv:demo1:app");
+            isl.Shot();
+            save("cast-3-choose-window.png", "No app was in front: a list of windows to choose from");
+            isl.ClickHit("cast:back");
+            isl.SetCast(new List<CastTv>(), "ffmpeg.exe", "Google Chrome");
+            isl.Shot();
+            save("cast-4-empty.png", "Nothing found on the network");
+            isl.SetCast(tvs, null, "Google Chrome");
+            isl.Shot();
+            save("cast-5-no-ffmpeg.png", "ffmpeg is the one optional requirement");
+            isl.SetCast(tvs, "ffmpeg.exe", "Google Chrome");
+            isl.Shot();
+            isl.ClickHit("tv:demo2:screen");
+            isl.Shot();
+            save("cast-6-connecting.png", "Connecting...");
+            var sw = Stopwatch.StartNew();
+            while (isl.castState != "casting" && sw.ElapsedMilliseconds < 5000) Thread.Sleep(50);
+            isl.Shot();
+            save("cast-7-casting.png", "Casting: the button reads Stop cast - Bedroom TV; one click stops it");
+            isl.ClickHit("cast");
+            isl.Shot();
+            return 0;
         }
 
         static Item Bat(string name, string glyph, int pct, string detail, bool charging)
@@ -3693,11 +4073,14 @@ namespace BatteryFloat
             var miAwake = new ToolStripMenuItem("Keep awake (lid closed keeps running)", null, delegate { ToggleAwake(); });
             var miClaude = new ToolStripMenuItem("Claude accounts");
             var miClear = new ToolStripMenuItem("Clear the shelf", null, delegate { ClearShelf(); });
-            menu.Items.AddRange(new ToolStripItem[] { miAwake, miClaude, miClear, new ToolStripSeparator(), miAuto, miFull, miRefresh, miDiag, new ToolStripSeparator(), miExit });
+            var miCast = new ToolStripMenuItem("Cast to a TV...", null, delegate { Peek(); if (castState != "") StopCast(); else if (!castPanel) OpenCast(); });
+            menu.Items.AddRange(new ToolStripItem[] { miAwake, miCast, miClaude, miClear, new ToolStripSeparator(), miAuto, miFull, miRefresh, miDiag, new ToolStripSeparator(), miExit });
             menu.Opening += delegate
             {
                 miAuto.Checked = cfg.Autostart; miFull.Checked = cfg.HideFullscreen;
                 miAwake.Checked = awake;
+                miCast.Visible = CastOn;
+                miCast.Text = castState != "" ? "Stop cast - " + castTvName : "Cast to a TV...";
                 miClear.Enabled = shelf.Count > 0;
                 miClaude.DropDownItems.Clear();
                 miClaude.DropDownItems.Add(new ToolStripMenuItem("Save current Claude login as a slot", null, delegate { SaveLoginNow(); }));
@@ -3811,6 +4194,8 @@ namespace BatteryFloat
                 sb.Append("taildrop targets:");
                 foreach (Target t in targets) sb.Append("  " + t.Label + "=" + t.Name + (t.Online ? " online" : " offline"));
                 sb.AppendLine(targetsErr != null ? "  (error: " + targetsErr + ")" : "");
+                sb.AppendLine("cast: " + (!CastOn ? "off (cast=off)" : (castState != "" ? castState + " to " + castTvName + (castSess != null ? " via " + castSess.Variant + (castSess.AudioIncluded ? " with audio" : " video only") : "") : "idle")) +
+                    "  ffmpeg " + (CastFfmpeg.Find() ?? "not found") + "  TVs " + string.Join(", ", castTvs.Select(x => x.Name).ToArray()));
                 sb.AppendLine("shelf (" + shelf.Count + "):");
                 foreach (ShelfItem it in shelf) sb.AppendLine("  " + it.Name + "  " + (it.Status.Length > 0 ? it.Status : "ready") + (it.Error != null ? "  " + it.Error : ""));
                 sb.AppendLine("claude slots (" + slots.Count + "):" + (Accounts.LastError.Length > 0 ? "  last error: " + Accounts.LastError : ""));
@@ -3833,6 +4218,7 @@ namespace BatteryFloat
         void ExitApp()
         {
             try { apple.EnsureRunning(false); } catch { }
+            try { castScan.Stop(); if (castSess != null) castSess.Stop(true); } catch { }   // a cast never outlives the app either
             try { if (cfg.RestorePending) KeepAwake.Restore(cfg); } catch { }   // keep awake never outlives the app
             Application.Exit();
         }
@@ -4124,12 +4510,15 @@ namespace BatteryFloat
         public List<CastTv> Shown() { lock (lk) return all.Where(t => t.Video).OrderBy(t => t.Name, StringComparer.OrdinalIgnoreCase).ToList(); }
         public List<CastTv> All() { lock (lk) return new List<CastTv>(all); }
 
-        public void Start(int millis)
+        public void Start(int millis) { Start(millis, false); }
+
+        // keep = true: the list found before stays on show until the new scan has an answer (a panel that is reopened is not blank)
+        public void Start(int millis, bool keep)
         {
             int g;
-            lock (lk) { g = ++gen; state = new MdnsState(); all = new List<CastTv>(); Scanning = true; Error = ""; }
+            lock (lk) { g = ++gen; state = new MdnsState(); if (!keep) all = new List<CastTv>(); Scanning = true; Error = ""; }
             Fire();
-            var t = new Thread(delegate () { try { Run(g, millis); } catch (Exception ex) { Error = ex.Message; } finally { if (g == gen) Scanning = false; Fire(); } });
+            var t = new Thread(delegate () { try { Run(g, millis); } catch (Exception ex) { Error = ex.Message; } finally { if (g == gen) { Scanning = false; if (keep) lock (lk) { if (state.Instances.Count == 0) all = new List<CastTv>(); } } Fire(); } });
             t.IsBackground = true;
             t.Name = "cast-scan";
             t.Start();
@@ -4298,6 +4687,17 @@ namespace BatteryFloat
                 return true;
             }
             catch { return false; }
+        }
+
+        public static IntPtr RawForeground() { return GetForegroundWindow(); }
+
+        [DllImport("user32.dll")] static extern bool SetWindowDisplayAffinity(IntPtr h, uint affinity);
+
+        // while a cast runs, the bar itself is left out of screen capture (WDA_EXCLUDEFROMCAPTURE, Windows 10 2004+), so the tab
+        // and the open bar do not show up on the TV. Off again when the cast ends: screenshots of the bar work as before.
+        public static bool HideFromCapture(IntPtr h, bool hide)
+        {
+            try { return SetWindowDisplayAffinity(h, hide ? 0x11u : 0u); } catch { return false; }
         }
 
         public static IntPtr Foreground(int ownPid)
@@ -5651,6 +6051,7 @@ namespace BatteryFloat
                 return Dump.Run(args.Length >= 2 ? args[1] : Path.Combine(Path.GetTempPath(), "batteryfloat-dump.txt"));
             if (args.Length >= 2 && args[0] == "--demo") return Island.Demo(args[1]);
             if (args.Length >= 2 && args[0] == "--discover") return CastScanner.Discover(args[1]);
+            if (args.Length >= 2 && args[0] == "--cast-demo") return Island.CastDemo(args[1]);
             if (args.Length >= 2 && args[0] == "--check-login") { File.WriteAllText(args[1], Accounts.Check()); return 0; }
             if (args.Length >= 1 && (args[0] == "--switch" || args[0] == "--accounts" || args[0] == "--guard" || args[0] == "--test-guard"))
             {

@@ -527,6 +527,53 @@ namespace BatteryFloat
 
         static bool WaitGone(int before, int ms) { var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { if (Ffmpegs() <= before) return true; Thread.Sleep(100); } return false; }
 
+        // the real Island (its real constructor, no window) opens the Cast panel against the real network: the TV list is whatever
+        // answers on this LAN (only the count is reported). The picture goes to BF_PANEL_PNG when that is set.
+        static void LivePanel()
+        {
+            Island i = Island.ForReal();
+            i.OpenCastReal(10000);
+            System.Drawing.Bitmap b = i.Shot();
+            string png = Environment.GetEnvironmentVariable("BF_PANEL_PNG");
+            if (!string.IsNullOrEmpty(png)) b.Save(png, System.Drawing.Imaging.ImageFormat.Png);
+            Ok("live: the real panel lists the Cast TVs on this network (" + i.TvCount + " with a screen)", i.PanelOpen && i.HitIds().Contains("cast") && i.HitIds().Count(x => x.EndsWith(":screen")) == i.TvCount);
+        }
+
+        // the real capture (screen, then one window) and the real loopback through the whole pipeline into the FAKE receiver:
+        // the stream the 'TV' fetches is saved to a temp folder, probed with ffprobe, and deleted
+        static void LiveSessions()
+        {
+            string ffmpeg = CastFfmpeg.Find();
+            string certDir = Environment.GetEnvironmentVariable("BF_CAST_CERT");
+            string py = Where("py.exe") ?? Where("python.exe");
+            string ffprobe = ffmpeg == null ? null : Path.Combine(Path.GetDirectoryName(ffmpeg), "ffprobe.exe");
+            if (ffmpeg == null || certDir == null || py == null || !File.Exists(ffprobe)) { Skip("live: real capture through the whole pipeline", "needs ffmpeg, python and the test certificate"); return; }
+            var targets = new List<KeyValuePair<string, CastTarget>>();
+            targets.Add(new KeyValuePair<string, CastTarget>("screen", CastWin.ForScreen()));
+            foreach (CastWin.Win w in CastWin.List(Process.GetCurrentProcess().Id))
+            {
+                CastTarget c = CastWin.ForWindow(w.Hwnd);
+                if (c.HasRect && c.W >= 200 && c.H >= 150) { targets.Add(new KeyValuePair<string, CastTarget>("window", c)); break; }
+            }
+            foreach (var kv in targets)
+            {
+                Fake f = StartFake(certDir, py, ffprobe, "--fetch 5");
+                if (f == null) { Ok("live: fake receiver started", false); return; }
+                var tv = new CastTv(); tv.Id = "fake"; tv.Name = "Fake TV"; tv.Host = "127.0.0.1"; tv.Port = f.Port; tv.Caps = 5;
+                var s = new CastSession(tv, kv.Value);
+                s.Start();
+                bool casting = WaitState(s, "casting", 40000);
+                bool probed = casting && f.WaitFor("PROBE", 25000);
+                string probe = f.Find("PROBE") ?? f.Find("FETCH") ?? "";
+                string how = s.Variant + (s.AudioIncluded ? " + loopback audio" : ", video only");
+                s.Stop(true);
+                Ok("live: real " + kv.Key + " capture (" + how + ") reaches the TV as H.264" + (s.AudioIncluded ? " + AAC" : ""),
+                    casting && probed && probe.Contains("video:h264") && (!s.AudioIncluded || probe.Contains("audio:aac")), s.State + " " + s.Message + " | " + probe);
+                f.Kill();
+                try { Directory.Delete(f.Dir, true); } catch { }
+            }
+        }
+
         // BF_TONE=1: plays 0.7 s of a 440 Hz tone at -60 dBFS (inaudible) on the default device and checks that the loopback hears it
         static void ToneTest()
         {
@@ -564,11 +611,30 @@ namespace BatteryFloat
                     args.RemoveRange(args.IndexOf("-flush_packets"), args.Count - args.IndexOf("-flush_packets"));
                     args.AddRange(new[] { "-t", "2", "-f", "null", "-" });
                     string text = CastFfmpeg.RunCapture(ff, string.Join(" ", args.Select(a => CastFfmpeg.Quote(a)).ToArray()), 30000);
+                    if (text.Contains("access denied")) { Skip("live: " + v + " captures the primary screen for 2 s", "desktop duplication is denied while the PC is locked (the cast falls back to gdigrab)"); continue; }
                     bool ok = text.Contains("frame=") || (!text.Contains("Error") && !text.Contains("Invalid") && !text.Contains("Cannot"));
                     Ok("live: " + v + " captures the primary screen for 2 s (null sink)", ok, text.Length > 300 ? text.Substring(text.Length - 300) : text);
                 }
             }
             if (Environment.GetEnvironmentVariable("BF_TONE") == "1") ToneTest();
+            // real windows on this PC: only counts and sizes are looked at, never titles or pixels
+            List<CastWin.Win> wins = CastWin.List(Process.GetCurrentProcess().Id);
+            Ok("live: the window list finds this PC's windows (" + wins.Count + ")", wins.Count > 0);
+            CastTarget wt = null;
+            foreach (CastWin.Win w in wins) { CastTarget c = CastWin.ForWindow(w.Hwnd); if (c.HasRect && c.W >= 64 && c.H >= 64) { wt = c; break; } }
+            if (wt == null || ff == null) Skip("live: ddagrab crop of a real window", "no usable window or no ffmpeg");
+            else
+            {
+                var o = new FfOpts();
+                List<string> args = CastFfmpeg.BuildArgs(wt, "ddagrab", o);
+                args.RemoveRange(args.IndexOf("-flush_packets"), args.Count - args.IndexOf("-flush_packets"));
+                args.AddRange(new[] { "-t", "1", "-f", "null", "-" });
+                string text = CastFfmpeg.RunCapture(ff, string.Join(" ", args.Select(a => CastFfmpeg.Quote(a)).ToArray()), 30000);
+                if (text.Contains("access denied")) Skip("live: ddagrab crop of a real window", "desktop duplication is denied while the PC is locked");
+                else Ok("live: ddagrab crops a real window's screen area (" + wt.W + "x" + wt.H + " at " + wt.X + "," + wt.Y + ", monitor " + wt.Monitor + ")", text.Contains("frame=") || (!text.Contains("Error") && !text.Contains("Invalid")), text.Length > 300 ? text.Substring(text.Length - 300) : text);
+            }
+            LivePanel();
+            LiveSessions();
             var la = new LoopbackAudio();
             bool open = la.Probe();
             Ok("live: WASAPI loopback opens on the default playback device (" + (open ? la.Rate + " Hz, " + la.Channels + " ch, " + (la.Float ? "float" : "16 bit") : la.Error) + ")", open, la.Error);
@@ -595,8 +661,94 @@ namespace BatteryFloat
 
 namespace BatteryFloat
 {
+    // The Cast button and panel driven through the same hit rectangles a mouse click would reach, on an Island that has no
+    // window (RenderBitmap offscreen) and a CastSession in Demo mode (no network, no ffmpeg).
     static class UiCases
     {
-        public static void Run(Action<string, bool> ok, Action<string, string> skip) { skip("ui", "not written yet"); }
+        static bool WaitCast(Island i, string state, int ms)
+        {
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < ms) { if (i.CastStateName == state) return true; System.Threading.Thread.Sleep(30); }
+            return i.CastStateName == state;
+        }
+
+        static long Hash(System.Drawing.Bitmap b)
+        {
+            long h = 17;
+            for (int y = 0; y < b.Height; y += 3) for (int x = 0; x < b.Width; x += 3) h = h * 31 + b.GetPixel(x, y).ToArgb();
+            return h;
+        }
+
+        static Action<string, bool, string> sink;
+        static void ok(string n, bool b) { sink(n, b, null); }
+        static void ok(string n, bool b, string d) { sink(n, b, d); }
+
+        public static void Run(Action<string, bool, string> report, Action<string, string> skip)
+        {
+            sink = report;
+            CastSession.Demo = true;
+            try
+            {
+                Island i = Island.ForCast(1.25f);
+                List<CastTv> tvs = Island.DemoTvs();
+                i.SetCast(tvs, "ffmpeg.exe", "Google Chrome");
+                System.Drawing.Bitmap closed = i.Shot();
+                ok("ui: the Cast button is in the controls row", i.HitIds().Contains("cast") && !i.PanelOpen);
+                ok("ui: its hint says what it does", i.HintForTest("cast").Contains("Cast to a TV"));
+                float wClosed = i.BarWidth;
+                ok("ui: click 1 opens the panel with every TV, two buttons each", i.ClickHit("cast") && i.PanelOpen);
+                System.Drawing.Bitmap open = i.Shot();
+                List<string> ids = i.HitIds();
+                ok("ui: each TV row has Full screen and This app, and there is a Rescan", tvs.All(t => ids.Contains("tv:" + t.Id + ":screen") && ids.Contains("tv:" + t.Id + ":app")) && ids.Contains("cast:rescan"));
+                ok("ui: the panel changes what is drawn", Hash(closed) != Hash(open) && open.Height > closed.Height);
+                ok("ui: no cast yet, so no TV was contacted", i.CastStateName == "");
+                // click 2: Full screen
+                ok("ui: click 2 (Full screen) starts connecting and closes the panel", i.ClickHit("tv:demo2:screen") && i.CastStateName == "connecting" && !i.PanelOpen);
+                i.Shot();
+                ok("ui: the button reads Connecting, then Stop cast", i.HintForTest("cast").Contains("Connecting to Bedroom TV") && WaitCast(i, "casting", 5000));
+                i.Shot();
+                ok("ui: while casting the hint is 'Stop cast - <TV>' and the notice says what is cast", i.HintForTest("cast") == "Stop cast - Bedroom TV" && i.NoticeText.Contains("Casting the screen to Bedroom TV"), i.NoticeText);
+                ok("ui: one click on the button stops it", i.ClickHit("cast") && i.CastStateName == "" && i.NoticeText == "Cast stopped");
+                i.Shot();
+                // This app, with an app that had focus
+                i.ClickHit("cast");
+                i.Shot();
+                ok("ui: This app casts the remembered window", i.ClickHit("tv:demo1:app") && WaitCast(i, "casting", 5000) && !i.PanelOpen);
+                ok("ui: ...and the notice names the app", i.NoticeText.Contains("Casting Google Chrome to Living Room TV"), i.NoticeText);
+                i.ClickHit("cast");
+                // This app, with nothing remembered: a window list
+                i.SetCast(tvs, "ffmpeg.exe", "");
+                i.ClickHit("cast");
+                i.Shot();
+                ok("ui: with no app remembered, This app offers 'Choose window...'", i.ClickHit("tv:demo3:app") && i.CastMode == "windows");
+                List<string> wids = i.HitIds();
+                i.Shot();
+                wids = i.HitIds();
+                ok("ui: the window list has a row per window and Back", wids.Contains("win:100") && wids.Contains("win:103") && wids.Contains("cast:back"), string.Join(",", wids.ToArray()));
+                ok("ui: Back returns to the TVs", i.ClickHit("cast:back") && i.CastMode == "list");
+                i.Shot();
+                i.ClickHit("tv:demo3:app");
+                i.Shot();
+                ok("ui: choosing a window casts it", i.ClickHit("win:101") && WaitCast(i, "casting", 5000));
+                i.ClickHit("cast");
+                // empty and missing ffmpeg
+                i.ClickHit("cast");
+                i.SetCast(new List<CastTv>(), "ffmpeg.exe", "Google Chrome");
+                i.Shot();
+                ok("ui: empty state has no TV buttons but keeps Rescan", !i.HitIds().Any(x => x.StartsWith("tv:")) && i.HitIds().Contains("cast:rescan"));
+                i.SetCast(tvs, null, "Google Chrome");
+                i.Shot();
+                ok("ui: without ffmpeg the TV buttons are not clickable", !i.HitIds().Any(x => x.StartsWith("tv:")) && !i.ClickHit("tv:demo1:screen"));
+                // cast=off
+                i.SetCastEnabled(false);
+                i.Shot();
+                ok("ui: cast=off removes the button", !i.HitIds().Contains("cast") && !i.CastButtonShown);
+                var cfg = Settings.Parse(new[] { "autostart=1", "cast=off" });
+                var cfg2 = Settings.Parse(new[] { "cast=on" });
+                var cfg3 = Settings.Parse(new string[0]);
+                ok("settings: cast=off / on / default", !cfg.Cast && cfg2.Cast && cfg3.Cast);
+            }
+            finally { CastSession.Demo = false; }
+        }
     }
 }

@@ -2,7 +2,7 @@
 
 A small tab under the laptop camera, at the top centre of the screen. It is always there (except during fullscreen apps).
 Hover it and it slides open into an info bar. The top row holds the controls: your live **Claude account** with its usage,
-**Keep awake**, and **Taildrop** buttons for sending files. Below it, while anything is connected, a second row shows up to 4
+**Keep awake**, **Cast** (to a smart TV, in two clicks) and **Taildrop** buttons for sending files. Below it, while anything is connected, a second row shows up to 4
 battery devices and USB drives. Move the mouse away and it closes.
 
 ![The tab under the camera opens on hover into an info bar: batteries in green, amber and red with a charging bolt, then USB drives with free space in blue, amber and red, then both together](assets/showcase.gif)
@@ -15,11 +15,14 @@ in a folder of your own (for example `C:\Tools\battery-float\bin`) and run it on
 For a desktop icon, right-click the exe > Show more options > Send to > Desktop (create shortcut): the exe carries the logo.
 There is nothing else to install: Windows 10/11 already ships .NET Framework 4.8.
 
-To build it yourself instead: `tools\build.cmd` (writes `bin\batteryfloat.exe`).
+To build it yourself instead: `tools\build.cmd` (writes `bin\batteryfloat.exe`). `tools\build.cmd bin\batteryfloat.new.exe`
+builds beside a running copy (a running exe is locked), and `tools\test.cmd` runs the self-test (see Files and commands).
 
 Optional, for the extra features:
 - **Drop to send** needs [Tailscale](https://tailscale.com) installed and signed in here and on the devices you send to
   (PCs, Android or iPhone). Without it the shelf still works, but there are no device buttons.
+- **Cast** needs [ffmpeg](https://ffmpeg.org) (`winget install Gyan.FFmpeg`). It is found on PATH, then in winget's package
+  folder. Without it the Cast panel lists your TVs but shows *Cast needs ffmpeg: winget install Gyan.FFmpeg*.
 - **Claude accounts** needs [Claude Code](https://claude.com/claude-code) (the `claude` CLI) signed in at least once.
   Without it the account item just says *no saved login*.
 
@@ -52,6 +55,38 @@ Optional, for the extra features:
   "Stays on with the lid closed. Lower the brightness."
 - **OFF:** puts the saved values back on the power plan they came from. Exit does the same.
 - **It never survives a restart.** If the app crashed while it was ON, the next start sees `restore_pending=1` and restores.
+
+## Cast to a TV (any Google Cast TV, no Chrome menu)
+Two clicks: **Cast**, then **Full screen** or **This app** on the TV's row. The TVs are the ones Chrome's cast menu shows
+(Chromecast, Google TV, Android TV and TVs with Cast built in).
+- **Click 1: Cast** opens a panel under the top row. It lists the TVs on your Wi-Fi and asks the network only now (a background
+  thread, at most a few seconds, never at start-up; **Rescan** asks again). Speakers and speaker groups are left out: only
+  devices that can show video are listed. No answer shows *No TVs found - same Wi-Fi?*.
+- **Click 2:** a TV row has two buttons.
+  - **Full screen** casts the primary monitor.
+  - **This app: Google Chrome** casts the window that had focus before you opened the bar (the bar never takes focus, so it is
+    simply the window you were in). If no app was in front there is a *Choose window...* list instead.
+  - A window is cast as **its area of the screen** (a crop), not through the window itself: capturing the window directly gives
+    black frames for Chrome, Edge and Electron apps. So what is on top of that area is what the TV shows, and moving the window
+    afterwards does not move the crop. Resizing it letterboxes.
+- **While casting** the button reads **Stop cast - <TV>**: one click stops it. So does the tray menu (right-click > *Stop cast*),
+  which also works while the bar is hidden by a fullscreen app. While a cast runs the bar asks Windows to stay out of screen
+  capture (Windows 10 2004 and later), so it should not show on the TV.
+- **Sound** is what the PC plays (WASAPI loopback, read through COM, no driver or extra tool), AAC in the stream. If the
+  playback device cannot be opened the cast goes on without sound and the notice says *(no sound)*. The PC's own volume and mute
+  apply: a muted PC casts silence.
+- **How it works.** `ffmpeg` captures (`ddagrab` on the GPU, `gdigrab` as the fallback, for example while the PC is locked) and
+  encodes H.264 (x264 ultrafast, zerolatency, up to 1080p, 30 fps, a keyframe every second) and AAC into a fragmented MP4. A
+  small web server inside the widget, bound to the PC's address on the network that reaches the TV and answering only the TV,
+  serves it live. The widget then opens the TV's Cast connection (TLS on port 8009), starts the Default Media Receiver and tells
+  it to play that address as a live stream. ffmpeg runs in a Job Object: if the widget dies, ffmpeg dies with it.
+- **It ends cleanly** when you stop it, when the TV leaves the app or is switched off, when the picture source dies (the window
+  closed) or when the widget exits: ffmpeg is killed, the server's port is closed and the TV is told to stop its player.
+- **Limits.** The delay is a few seconds (one-second pieces plus the TV's own buffer), so it suits slides and video, not games.
+  One cast at a time. Windows asks once to let Battery Code through the firewall (for the TV list and because the TV pulls the
+  stream from your PC): allow it for your private network. Protected video (Netflix and similar) shows black. Only the
+  primary monitor and windows on it are tested.
+- Right-click > **Cast to a TV...** opens the same panel, and `cast=off` in `settings.ini` hides the whole feature.
 
 ## Drop to send (Taildrop)
 - **Drop files** on the tab or the bar and they land on a shelf (icon or thumbnail, name, status, x to remove). The shelf is
@@ -145,7 +180,7 @@ Optional, for the extra features:
   bar with "Battery Code is running".
 - It closes 180 ms after the pointer leaves the bar.
 - It hides while a fullscreen app or presentation runs.
-- Right-click the open bar for Keep awake, Claude accounts (switch, save, forget), Clear the shelf, Start with Windows,
+- Right-click the open bar for Keep awake, Cast to a TV, Claude accounts (switch, save, forget), Clear the shelf, Start with Windows,
   Hide during fullscreen apps, Refresh, Diagnostics and Exit.
 - **Bluetooth resets.** Turning Bluetooth off and on, sleep and resume, or a restart of the Bluetooth service can silently kill
   the advert listener. Battery Code rebuilds it on its own:
@@ -164,6 +199,7 @@ Optional, for the extra features:
   | Key | Meaning |
   |---|---|
   | `autostart`, `hidefullscreen` | the two menu options (1 = on) |
+  | `cast` | `off` hides the Cast button and its menu item (default `on`) |
   | `restore_pending`, `lid_scheme`, `lid_ac`, `lid_dc` | Keep awake: the saved lid-close actions to put back |
   | `account_order` | Claude accounts in auto-switch order (default `Max,Business,Ultra`) |
   | `shelf` | one line per file on the shelf |
@@ -209,6 +245,17 @@ HaloBattery (github.com/HeyOkay/HaloBattery) for those. Thunderbolt/NVMe externa
 - `batteryfloat.exe --test-guard <file>`: runs a switch and the guard on made-up login files in a temp folder (fake
   tokens, no network) and writes PASS or FAIL.
 - `batteryfloat.exe --pinned-demo`: like `--pinned`, with made-up devices.
+- `batteryfloat.exe --discover <file>`: asks the network for Cast devices for 8 s and writes one line each (name, model,
+  capability bits, address, shown or hidden). It sends only the mDNS question; no device is ever connected to.
+- `batteryfloat.exe --cast-demo <folder>`: draws the Cast button and panel with made-up TVs into PNGs (`cast-*.png`), without
+  a window, the network or ffmpeg.
+- `tools\test.cmd [--live]`: builds `bin\batteryfloat.selftest.exe` (the widget plus `tools\selftest.cs`) and runs it. It opens no
+  window and never contacts a TV: sessions run against `tools\cast_fake_receiver.py`, a TLS server on 127.0.0.1 that decodes
+  every message with its own protobuf reader, plays the TV and fetches the stream for ffprobe. It covers the CastMessage
+  encoding, the mDNS parser (made-up packets), the MP4 splitter, the ffmpeg command lines, the HTTP server, the panel and
+  the whole connect / load / stop / TV-leaves flows. It needs Python 3 and openssl (Git for Windows has one) for the fake
+  receiver's certificate; without them those parts are skipped. `--live` also captures this PC for real into a null sink or
+  the fake receiver, and opens WASAPI loopback.
 - `batteryfloat.exe --check-login <file>`: a read-only check that the account switch can rewrite the two Claude login files
   without changing anything else, and which login is live. It never prints a token.
 - To rebuild the GIF: `batteryfloat.exe --demo <dir>`, then `py -3.13 tools\make_gif.py <dir>`. The result goes to `assets\showcase.gif`.
@@ -230,6 +277,9 @@ HaloBattery (github.com/HeyOkay/HaloBattery) for those. Thunderbolt/NVMe externa
 - **Bluetooth and drives**: read only. It listens to BLE adverts and reads battery and free-space values, and never pairs,
   connects or writes anything.
 - **Network**:
+  - **Cast** (only after you click Cast): an mDNS question to 224.0.0.251:5353 on each network adapter; a TLS connection to
+    the TV you pick (port 8009); a listening port on your PC's address on that network, answering only that TV. `ffmpeg.exe`
+    is started as a hidden child process and also captures the screen or one window and the sound the PC plays.
   - **Tailscale:** the local `tailscale.exe` lists your devices and sends the files you drop.
   - **api.anthropic.com:** `/api/oauth/usage`, every 5 min per saved account.
   - **platform.claude.com:** `/v1/oauth/token`, only to refresh an expired login of an account that is not live.
