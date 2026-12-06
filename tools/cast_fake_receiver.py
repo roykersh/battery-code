@@ -10,6 +10,7 @@ It never touches a real TV and a real TV never talks to it. It:
   - on LOAD behaves like a TV: fetches the stream URL for --fetch seconds, saves the bytes, runs ffprobe on them;
   - --leave-after: that many seconds after LOAD it reports that another app took over (the "TV left" case);
   - --close-after: that many seconds after LOAD it drops the connection (the "TV unplugged" case).
+  - --no-fetch: says PLAYING but never fetches the URL (a firewall between the TV and the PC).
 It prints one line per event on stdout: READY <port>, MSG <ns> <type>, PB ok|BAD, LOAD <url>, FETCH <bytes>, PROBE <codecs w x h>, STOP.
 """
 import argparse
@@ -159,7 +160,8 @@ class Conn:
                 "dst=" + dst, "autoplay=" + str(p.get("autoplay")))
             self.send(dst, src, ns, {"type": "MEDIA_STATUS", "requestId": rid, "status": [
                 {"mediaSessionId": 1, "playerState": "PLAYING", "currentTime": 0, "media": media}]})
-            threading.Thread(target=self.fetch, args=(media.get("contentId"),), daemon=True).start()
+            if not self.args.no_fetch:
+                threading.Thread(target=self.fetch, args=(media.get("contentId"),), daemon=True).start()
             if self.args.leave_after:
                 threading.Timer(self.args.leave_after, self.leave).start()
             if self.args.close_after:
@@ -212,6 +214,7 @@ def main():
     ap.add_argument("--close-after", type=float, default=0)
     ap.add_argument("--ffprobe", default="ffprobe")
     ap.add_argument("--max-conns", type=int, default=1)
+    ap.add_argument("--no-fetch", action="store_true", help="answer PLAYING but never pull the stream (a firewall in the way)")
     args = ap.parse_args()
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(args.cert, args.key)

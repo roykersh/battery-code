@@ -3828,7 +3828,13 @@ namespace BatteryFloat
 
         internal static Island ForCast(float scale) { return new Island(scale, true); }
         // the real constructor, never shown: the self-test's --live run opens the real panel against the real network
-        internal static Island ForReal() { return new Island(new Settings(), true); }
+        internal static Island ForReal()
+        {
+            var i = new Island(new Settings(), true);
+            // the self-test shares the PC with the running widget: no watching of (or writing to) the Claude login files from here
+            try { i.credWatch.EnableRaisingEvents = false; i.confWatch.EnableRaisingEvents = false; i.syncDebounce.Dispose(); } catch { }
+            return i;
+        }
         internal void OpenCastReal(int waitMs)
         {
             OpenCast();
@@ -4195,7 +4201,7 @@ namespace BatteryFloat
                 foreach (Target t in targets) sb.Append("  " + t.Label + "=" + t.Name + (t.Online ? " online" : " offline"));
                 sb.AppendLine(targetsErr != null ? "  (error: " + targetsErr + ")" : "");
                 sb.AppendLine("cast: " + (!CastOn ? "off (cast=off)" : (castState != "" ? castState + " to " + castTvName + (castSess != null ? " via " + castSess.Variant + (castSess.AudioIncluded ? " with audio" : " video only") : "") : "idle")) +
-                    "  ffmpeg " + (CastFfmpeg.Find() ?? "not found") + "  TVs " + string.Join(", ", castTvs.Select(x => x.Name).ToArray()));
+                    "  ffmpeg " + (CastFfmpeg.FindCached() ?? "not found") + "  TVs " + string.Join(", ", castTvs.Select(x => x.Name).ToArray()));
                 sb.AppendLine("shelf (" + shelf.Count + "):");
                 foreach (ShelfItem it in shelf) sb.AppendLine("  " + it.Name + "  " + (it.Status.Length > 0 ? it.Status : "ready") + (it.Error != null ? "  " + it.Error : ""));
                 sb.AppendLine("claude slots (" + slots.Count + "):" + (Accounts.LastError.Length > 0 ? "  last error: " + Accounts.LastError : ""));
@@ -4961,6 +4967,19 @@ namespace BatteryFloat
             return null;
         }
 
+        static string cachedFind;
+        static DateTime cachedAt = DateTime.MinValue;
+
+        // for the diagnostics, which run every 30 s on the UI thread: a miss is a directory search, so remember the answer
+        public static string FindCached()
+        {
+            lock (typeof(CastFfmpeg))
+            {
+                if ((DateTime.Now - cachedAt).TotalMinutes > 5) { cachedFind = Find(); cachedAt = DateTime.Now; }
+                return cachedFind;
+            }
+        }
+
         static readonly Dictionary<string, string> encoderCache = new Dictionary<string, string>();
 
         // libx264 when this ffmpeg has it (it kept 30 fps at 1080p on a laptop CPU where the hardware encoders did not); else a hardware one
@@ -5607,6 +5626,8 @@ namespace BatteryFloat
         public Process Proc;
         public int Port;                                  // overrides the Tv's, for the tests
         public int LostLimitSeconds = 20;
+        public int FetchWaitMs = 15000;                   // how long the TV may take to start pulling the stream once it says PLAYING
+        public bool InJob;                                // ffmpeg is in the kill-on-close Job Object
 
         LoopbackAudio audio;
         CastLink link;
@@ -5689,7 +5710,11 @@ namespace BatteryFloat
                 played = true;
                 link.Send(transportId, CastLink.NsMedia, LoadJson());
                 loadSent = true;
-                if (!WaitFor(mediaOk, 25000)) throw new CastError(failText ?? "The TV didn't start the stream.");
+                if (!WaitFor(mediaOk, 25000)) throw new CastError(failText ?? ("The TV didn't start the stream." + FirewallHint()));
+                // the TV says it plays, but it has to PULL the stream from this PC: until it has, a firewall may be eating its connection
+                var fw = Stopwatch.StartNew();
+                while (Http.Gets == 0 && fw.ElapsedMilliseconds < FetchWaitMs) { Check(); stopping.WaitOne(100); }
+                if (Http.Gets == 0) throw new CastError("The TV couldn't reach this PC." + FirewallHint());
                 Check();
                 Set("casting", "Casting to " + Tv.Name);
                 Watch();
@@ -5723,6 +5748,12 @@ namespace BatteryFloat
                 if (failText != null) return false;
             }
             return false;
+        }
+
+        // appended to a failure when the TV never asked this PC for the stream
+        string FirewallHint()
+        {
+            return Http != null && Http.Gets == 0 ? " If Windows asked about the firewall, allow Battery Code on private networks, then cast again." : "";
         }
 
         string LoadJson()
@@ -5761,7 +5792,7 @@ namespace BatteryFloat
                 lock (errTail) errTail.Clear();
                 Process p = Process.Start(psi);
                 Proc = p;
-                CastJob.Assign(p);
+                InJob = CastJob.Assign(p);
                 Variant = variant;
                 StreamHub hub = Hub;
                 var rt = new Thread(delegate ()
@@ -5868,7 +5899,7 @@ namespace BatteryFloat
                 if (type == "LOAD_FAILED" || type == "INVALID_REQUEST" || type == "LOAD_CANCELLED")
                 {
                     if (State == "casting") End("The TV stopped the stream.");
-                    else { failText = "The TV couldn't play the stream (" + type.ToLowerInvariant().Replace('_', ' ') + ")."; mediaOk.Set(); }
+                    else { failText = "The TV couldn't play the stream (" + type.ToLowerInvariant().Replace('_', ' ') + ")." + FirewallHint(); mediaOk.Set(); }
                 }
                 else if (type == "MEDIA_STATUS")
                 {
@@ -5879,7 +5910,7 @@ namespace BatteryFloat
                             var sd = o as Dictionary<string, object>;
                             string ps = S(sd, "playerState"), why = S(sd, "idleReason");
                             if (ps == "PLAYING" || ps == "BUFFERING") { mediaPlayed = true; mediaOk.Set(); }
-                            else if (ps == "IDLE" && why == "ERROR") { if (State == "casting") End("The TV couldn't keep playing the stream."); else { failText = "The TV couldn't play the stream."; mediaOk.Set(); } }
+                            else if (ps == "IDLE" && why == "ERROR") { if (State == "casting") End("The TV couldn't keep playing the stream."); else { failText = "The TV couldn't play the stream." + FirewallHint(); mediaOk.Set(); } }
                             else if (ps == "IDLE" && mediaPlayed && (why == "CANCELLED" || why == "INTERRUPTED" || why == "FINISHED")) End("The cast ended on the TV.");
                         }
                 }

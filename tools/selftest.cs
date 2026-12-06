@@ -35,6 +35,7 @@ namespace BatteryFloat
         [STAThread]
         public static int Main(string[] args)
         {
+            if (args.Length >= 3 && args[0] == "--crash-child") return CrashChild(int.Parse(args[1]), args[2]);
             string outFile = args.Length > 0 ? args[0] : Path.Combine(Path.GetTempPath(), "batteryfloat-selftest.txt");
             bool live = args.Contains("--live");
             CastLink.LoopbackOnly = true;
@@ -387,7 +388,12 @@ namespace BatteryFloat
             public bool Has(string s) { lock (Lines) return Lines.Any(l => l.Contains(s)); }
             public string Find(string s) { lock (Lines) return Lines.FirstOrDefault(l => l.Contains(s)); }
             public bool WaitFor(string s, int ms) { var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { if (Has(s)) return true; Thread.Sleep(50); } return false; }
-            public void Kill() { try { if (!P.HasExited) P.Kill(); } catch { } }
+            public void Kill()
+            {
+                try { if (!P.HasExited) P.Kill(); } catch { }
+                try { P.WaitForExit(2000); } catch { }
+                for (int i = 0; i < 5; i++) { try { if (Dir != null) Directory.Delete(Dir, true); return; } catch { Thread.Sleep(200); } }   // it holds a copy of the fetched stream
+            }
         }
 
         static string Where(string name)
@@ -415,6 +421,20 @@ namespace BatteryFloat
             if (!f.WaitFor("READY", 15000)) { f.Kill(); return null; }
             f.Port = int.Parse(f.Find("READY").Split(' ')[1]);
             return f;
+        }
+
+        // --crash-child <port> <marker>: a cast against the fake receiver that the parent test kills with Process.Kill
+        static int CrashChild(int port, string marker)
+        {
+            CastLink.LoopbackOnly = true;
+            var tv = new CastTv(); tv.Id = "fake"; tv.Name = "Fake TV"; tv.Host = "127.0.0.1"; tv.Port = port; tv.Caps = 5;
+            var s = new CastSession(tv, CastWin.ForScreen());
+            s.TestVideo = "testsrc2=size=640x360:rate=30";
+            s.Start();
+            if (!WaitState(s, "casting", 30000)) return 2;
+            File.WriteAllText(marker, "casting");
+            Thread.Sleep(Timeout.Infinite);
+            return 0;
         }
 
         static int Ffmpegs() { return Process.GetProcessesByName("ffmpeg").Length; }
@@ -460,7 +480,7 @@ namespace BatteryFloat
             Ok("session: heartbeat is answered", f.WaitFor("MSG heartbeat PONG", 8000));
             Ok("session: the 'TV' fetched the stream and ffprobe finds H.264 video and AAC audio",
                 f.WaitFor("PROBE", 20000) && f.Find("PROBE").Contains("video:h264") && f.Find("PROBE").Contains("audio:aac"), f.Find("PROBE") ?? f.Find("FETCH"));
-            Ok("session: ffmpeg is running while casting", Ffmpegs() > before);
+            Ok("session: ffmpeg is running while casting, in the kill-on-close Job Object", Ffmpegs() > before && s.InJob);
             int port = s.Http != null ? s.Http.Port : 0;
             s.Stop(true);
             Ok("session: Stop -> 'stopped', ffmpeg gone, HTTP port closed", s.State == "stopped" && Ffmpegs() == before && PortClosed(port), s.State + " ffmpeg=" + Ffmpegs() + " before=" + before);
@@ -494,6 +514,30 @@ namespace BatteryFloat
             s.TestVideo = "testsrc2=size=320x180:rate=30";
             s.Start();
             Ok("session: no receiver -> 'error' with a message, ffmpeg cleaned up", WaitState(s, "error", 25000) && s.Message.Length > 0 && WaitGone(before, 4000), s.State + " " + s.Message);
+
+            // 4b. the TV says PLAYING but never pulls the stream (a firewall): not 'casting', an error that names the firewall
+            f = StartFake(certDir, py, ffprobe, "--no-fetch");
+            s = NewSession(f, false);
+            s.FetchWaitMs = 3000;
+            var nf = new List<string>();
+            s.OnState = delegate (CastSession x, string st, string m) { lock (nf) nf.Add(st); };
+            s.Start();
+            Ok("session: a TV that never fetches the stream is an 'error' that mentions the firewall, never 'casting'",
+                WaitState(s, "error", 30000) && s.Message.Contains("firewall") && !nf.Contains("casting") && WaitGone(before, 4000), s.State + " " + s.Message + " " + string.Join(",", nf.ToArray()));
+            f.Kill();
+
+            // 4c. the widget process dies without any teardown: the Job Object must take ffmpeg with it
+            f = StartFake(certDir, py, ffprobe, "--fetch 60");
+            string marker = Path.Combine(f.Dir, "child-casting.txt");
+            var cpsi = new ProcessStartInfo(Process.GetCurrentProcess().MainModule.FileName, "--crash-child " + f.Port + " \"" + marker + "\"");
+            cpsi.UseShellExecute = false; cpsi.CreateNoWindow = true;
+            Process child = Process.Start(cpsi);
+            var cw = Stopwatch.StartNew();
+            while (!File.Exists(marker) && cw.ElapsedMilliseconds < 45000 && !child.HasExited) Thread.Sleep(100);
+            int during = Ffmpegs();
+            try { child.Kill(); child.WaitForExit(5000); } catch { }
+            Ok("session: a hard-killed widget leaves no ffmpeg behind (Job Object)", File.Exists(marker) && during > before && WaitGone(before, 5000), "marker " + File.Exists(marker) + " during " + during + " before " + before);
+            f.Kill();
 
             // 5. ffmpeg missing
             f = StartFake(certDir, py, ffprobe, "");
@@ -570,7 +614,6 @@ namespace BatteryFloat
                 Ok("live: real " + kv.Key + " capture (" + how + ") reaches the TV as H.264" + (s.AudioIncluded ? " + AAC" : ""),
                     casting && probed && probe.Contains("video:h264") && (!s.AudioIncluded || probe.Contains("audio:aac")), s.State + " " + s.Message + " | " + probe);
                 f.Kill();
-                try { Directory.Delete(f.Dir, true); } catch { }
             }
         }
 
