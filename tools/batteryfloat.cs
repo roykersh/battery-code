@@ -6134,6 +6134,7 @@ namespace BatteryFloat
         {
             foreach (CsStream s in Streams)
             {
+                if (s.Packets == 0 && Environment.GetEnvironmentVariable("BF_SR0") != "1") continue;   // like libcast: a stream's first report follows its first frame
                 double now = Now;
                 var p = new byte[28];
                 p[0] = 0x80; p[1] = 200; p[2] = 0; p[3] = 6;
