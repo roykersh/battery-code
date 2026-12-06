@@ -69,8 +69,8 @@ cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
   | Button | What it casts | Delay |
   |---|---|---|
   | **Play a file...** (or drop a video file on the row) | a video file from this PC, played by the TV itself | none: the TV reads the file and you seek with its remote |
-  | **Full screen** / **This app: Google Chrome** | the screen, or the window that had focus before you opened the bar, through Chrome's own Cast | a fraction of a second (measured only up to "Chrome started the mirroring"; see below) |
-  | the same two, when Chrome is missing or cannot find the TV | the built-in ffmpeg stream | about 2 s measured (1 s pieces plus the TV's buffer) |
+  | **Full screen** / **This app: Google Chrome** | the screen, or the window that had focus before you opened the bar, through the built-in Cast Streaming sender (the protocol Chrome's own Cast uses), no Chrome and no window | the TV's target delay (250 ms) plus about 0.1 s of encoding; picture and sound share one clock (see below) |
+  | the same two, when the TV does not accept the mirroring app (or `cast_engine=stream`) | the built-in ffmpeg stream | about 2 s measured (1 s pieces plus the TV's buffer) |
 
 - **Play a file.** The TV pulls the file from a small web server in the widget (HTTP with Range, so it can seek) and plays it
   with its own decoder: full quality, no encoding on the PC, no delay. A Cast TV plays MP4 / M4V / MOV / MKV / WebM with H.264
@@ -78,13 +78,33 @@ cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
   is converted by ffmpeg while it plays, and a file the TV refuses is converted too; converted files play live, so they
   cannot be seeked from the TV's remote. Without ffmpeg an unplayable format says so and what to install. The file's own sound
   is the TV's: the PC stays silent.
-- **Full screen / This app through Chrome.** The widget starts a separate Chrome of its own (profile in
+- **Full screen / This app, built-in Cast Streaming (the default).** The widget talks to the TV the way Chrome does: it launches
+  the TV's *Chrome Mirroring* app (0F5096E8), sends an OFFER (H.264 + Opus, 16:9 canvas, target delay 250 ms) and gets the TV's
+  UDP port in the ANSWER. Then ffmpeg encodes the screen (`ddagrab` on the GPU, `h264_qsv` when the PC has Intel Quick Sync,
+  else x264 ultrafast; letterbox bars are added on the GPU) and Opus, and the widget packetizes the frames itself: Cast packets
+  (RTP + 7 byte Cast header) encrypted with AES-128-CTR, RTCP sender reports every 500 ms, retransmits on the TV's NACKs and a
+  new key frame when it asks. No Chrome, no window, no web server: the TV is not reading anything from this PC.
+  - *Sync.* Picture and sound are stamped from the same capture clock (a minimum filter over the arrival times of both
+    streams, so the pipeline's own jitter does not move the stamps), and the TV plays each frame at its stamp + 250 ms. The
+    constant ffmpeg delays (video 60 ms, sound 35 ms) are estimates, not measured on the TV: **no receiver gives a playout
+    log, so the A/V offset on the real TV is not measured by an instrument**, only checked by eye.
+  - *Sound* is what the PC plays after the volume (WASAPI loopback), so muting the PC also silences the TV cast. The PC keeps
+    playing its own sound as well (an echo if the TV is in the same room): use headphones on the PC.
+  - *Start:* about 1.4 to 2.8 s to the first picture on the TV with the encoder cached; the very first cast after an install
+    spends 3 to 6 s probing which encoder works (QSV or x264) and caches the answer in `%LOCALAPPDATA%\BatteryFloat\cast-encoder.txt`.
+  - If the TV does not take the mirroring app, or the capture cannot start, the widget says why in the notice and carries on
+    with the ffmpeg stream below.
+  - `settings.ini`: `cast_engine=auto` (default: built-in Cast Streaming, then the ffmpeg stream; Chrome only when ffmpeg is
+    missing), `mirror` (same as auto, never Chrome), `chrome` (Chrome's own Cast through DevTools, as below), `stream` (only the
+    ffmpeg stream).
+  - `batteryfloat.exe --cast-peek <file> <TV name part>` writes what app the TV runs (no cast is started).
+- **Full screen / This app through Chrome** (`cast_engine=chrome`, older and slower to start). The widget starts a separate Chrome of its own (profile in
   `%LOCALAPPDATA%\BatteryFloat\cast-chrome`, none of your tabs, a minimized window that is hidden once casting starts) and presses
   Chrome's Cast for you through DevTools (`Cast.startDesktopMirroring`); the "which screen / window" question is answered with
   `--auto-select-desktop-capture-source`, so there is no dialog. *This app* picks the window by its title, so two windows with
   the same title are ambiguous. Chrome's discovery finds this TV on only about half of its starts, so the widget starts Chrome
   again up to three times (about 10 s each, usually the first or second works), then falls back to the ffmpeg stream and says
-  why in the notice. `cast_engine=stream` in `settings.ini` skips Chrome. Not verified: the sound of a screen cast through
+  why in the notice. `cast_engine=chrome` selects this engine. Not verified: the sound of a screen cast through
   Chrome, and several monitors (the screen is picked as *Entire screen*, or *Screen 1* with more than one).
 - **The ffmpeg stream** (fallback). A window is cast as **its area of the screen** (a crop), not through the window itself:
   capturing the window directly gives black frames for Chrome, Edge and Electron apps. So what is on top of that area is what
@@ -271,12 +291,15 @@ HaloBattery (github.com/HeyOkay/HaloBattery) for those. Thunderbolt/NVMe externa
   content to one real TV for trying the pipeline (never the screen or your windows): a video file, a generated test pattern
   through the stream, or a window of a throwaway Chrome showing a clock page through Chrome's mirroring. It writes the TV's
   media status, what the TV runs before and after, and refuses speakers.
+- `... --cast-test <result> <TV> <seconds> mirror | mirror-loop | mirror-audio | mirror-screen [delay ms]`: the built-in Cast Streaming sender on a test
+  pattern and tone (`mirror-screen` casts this PC's screen: use it only when watching) and a
+  line of numbers (start time, frames, NACKs, checkpoints); `--cast-peek` is described above.
 - `batteryfloat.exe --cast-demo <folder>`: draws the Cast button and panel with made-up TVs into PNGs (`cast-*.png`), without
   a window, the network or ffmpeg.
 - `tools\test.cmd [--live]`: builds `bin\batteryfloat.selftest.exe` (the widget plus `tools\selftest.cs`) and runs it. It opens no
   window and never contacts a TV: sessions run against `tools\cast_fake_receiver.py`, a TLS server on 127.0.0.1 that decodes
   every message with its own protobuf reader, plays the TV and fetches the stream (or a file with Range requests) for ffprobe;
-  and `tools\cast_fake_chrome.py`, a fake Chrome DevTools server for the Chrome engine. It covers the CastMessage
+  and `tools\cast_fake_chrome.py`, a fake Chrome DevTools server for the Chrome engine. `cast_fake_receiver.py --mirror` also plays Chrome Mirroring: it checks the OFFER, answers it, decrypts the UDP frames (AES-CTR), writes them as H.264, and can drop a packet (NACK) or ask for a key frame (PLI). It covers the CastMessage
   encoding, the mDNS parser (made-up packets), the MP4 splitter, the ffmpeg command lines, the HTTP server, the panel and
   the whole connect / load / stop / TV-leaves flows. It needs Python 3 and openssl (Git for Windows has one) for the fake
   receiver's certificate; without them those parts are skipped. `--live` also captures this PC for real into a null sink or
