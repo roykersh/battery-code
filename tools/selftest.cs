@@ -15,6 +15,7 @@ using System.IO;
 using System.Linq;
 using System.Net;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 
 namespace BatteryFloat
@@ -40,9 +41,11 @@ namespace BatteryFloat
             bool live = args.Contains("--live");
             CastLink.LoopbackOnly = true;
             CastSession.Engine = "stream";   // the session tests must never start Chrome
-            string[] sections = { "protobuf", "mdns", "hub", "ffmpeg", "targets", "http", "ui", "session", "chrome", "live" };
+            string[] sections = { "protobuf", "mdns", "hub", "ffmpeg", "targets", "http", "ui", "session", "mirror", "chrome", "live" };
+            string only = null; for (int ai = 0; ai + 1 < args.Length; ai++) if (args[ai] == "--only") only = args[ai + 1];
             foreach (string sec in sections)
             {
+                if (only != null && sec != only) continue;
                 try
                 {
                     if (sec == "protobuf") Protobuf();
@@ -53,6 +56,7 @@ namespace BatteryFloat
                     else if (sec == "http") HttpTests();
                     else if (sec == "ui") UiTests();
                     else if (sec == "session") SessionTests();
+                    else if (sec == "mirror") MirrorTests();
                     else if (sec == "chrome") ChromeTests();
                     else if (sec == "live") { if (live) LiveTests(); else Skip("live checks", "pass --live to run them"); }
                 }
@@ -488,6 +492,195 @@ namespace BatteryFloat
 
         static bool WaitState(CastSession s, string state, int ms) { var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { if (s.State == state) return true; Thread.Sleep(50); } return false; }
 
+
+        // ------------------------------------------------------------ Cast Streaming (Chrome Mirroring): crypto, packets, RTCP, and a whole session
+
+        static byte[] H(string hex) { var b = new byte[hex.Length / 2]; for (int i = 0; i < b.Length; i++) b[i] = Convert.ToByte(hex.Substring(i * 2, 2), 16); return b; }
+
+        static void MirrorTests()
+        {
+            // AES-CTR against NIST SP 800-38A F.5.1 (key 2b7e..., counter f0f1...fcfdfeff, two blocks: the counter must carry)
+            byte[] key = H("2b7e151628aed2a6abf7158809cf4f3c");
+            byte[] pt = H("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
+            // a frame-id/mask pair whose nonce is exactly the NIST counter: mask = counter ^ (frame id at bytes 8..11)
+            uint fid = 0x01020304;
+            byte[] ctr = H("f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff");
+            byte[] mask = (byte[])ctr.Clone();
+            mask[8] ^= 1; mask[9] ^= 2; mask[10] ^= 3; mask[11] ^= 4;
+            byte[] ct = CsCrypto.Crypt(CsCrypto.Ecb(key), mask, fid, pt, pt.Length);
+            Ok("cast streaming: AES-CTR matches the NIST test vector (nonce = frame id at bytes 8..11 xor mask)", CsCrypto.Hex(ct) == "874d6191b620e3261bef6864990db6ce5ae2c8e4d7a5ac8eb4ae1fcf0f2e8d66".Substring(0, 32) + CsCrypto.Hex(ct).Substring(32) && CsCrypto.Hex(ct).StartsWith("874d6191b620e3261bef6864990db6ce"), CsCrypto.Hex(ct));
+            Ok("cast streaming: the second block uses counter + 1 (NIST: 9806f66b7970fdff8617187bb9fffdff)", CsCrypto.Hex(ct).Substring(32, 32) == "9806f66b7970fdff8617187bb9fffdff", CsCrypto.Hex(ct));
+            Ok("cast streaming: encrypting twice gives the plaintext back", CsCrypto.Hex(CsCrypto.Crypt(CsCrypto.Ecb(key), mask, fid, ct, ct.Length)) == CsCrypto.Hex(pt));
+            // the counter carries across bytes: low word ff ff ff ff, two blocks
+            byte[] m2 = new byte[16]; m2[12] = m2[13] = m2[14] = m2[15] = 0xFF;
+            byte[] c2 = CsCrypto.Crypt(CsCrypto.Ecb(key), m2, 0, new byte[32], 32);
+            using (var aes = System.Security.Cryptography.Aes.Create())
+            {
+                aes.Mode = System.Security.Cryptography.CipherMode.ECB; aes.Padding = System.Security.Cryptography.PaddingMode.None; aes.Key = key;
+                var e = aes.CreateEncryptor();
+                byte[] b1 = new byte[16]; b1[12] = b1[13] = b1[14] = b1[15] = 0xFF;
+                byte[] b2 = new byte[16]; b2[11] = 1;
+                byte[] k1 = e.TransformFinalBlock(b1, 0, 16), k2 = e.TransformFinalBlock(b2, 0, 16);
+                Ok("cast streaming: the counter carries into higher bytes (128-bit big-endian increment)", CsCrypto.Hex(c2) == CsCrypto.Hex(k1) + CsCrypto.Hex(k2));
+            }
+
+            // Annex-B frames cut at the access unit delimiters, whatever the chunking
+            var au = new List<byte>();
+            byte[] aud = { 0, 0, 0, 1, 9, 0xF0 };
+            byte[] sps = { 0, 0, 0, 1, 0x67, 1, 2, 3 }, pps = { 0, 0, 0, 1, 0x68, 4 }, idr = { 0, 0, 1, 0x65, 9, 9, 9, 9 }, pslice = { 0, 0, 1, 0x41, 7, 7, 7 };
+            var stream = new List<byte>();
+            Action<byte[][]> addAu = delegate (byte[][] nals) { stream.AddRange(aud); foreach (var n in nals) stream.AddRange(n); };
+            addAu(new[] { sps, pps, idr }); addAu(new[] { pslice }); addAu(new[] { pslice }); addAu(new[] { pslice });
+            var frames = new List<string>(); var keys = new List<bool>();
+            var an = new CsAnnexB();
+            an.OnFrame = delegate (byte[] f, int n, bool isKey) { var c = new byte[n]; Array.Copy(f, c, n); frames.Add(CsCrypto.Hex(c)); keys.Add(isKey); };
+            byte[] all = stream.ToArray();
+            for (int i = 0; i < all.Length; i++) an.Feed(new[] { all[i] }, 1);   // one byte at a time: the worst chunking
+            Ok("annex-b: 3 frames out of 4 (the last waits for the next delimiter), delimiters dropped, first one is a key frame",
+                frames.Count == 3 && keys[0] && !keys[1] && !keys[2] && frames[1] == CsCrypto.Hex(pslice), frames.Count + " " + string.Join(",", keys.Select(k => k ? "K" : "d").ToArray()));
+            Ok("annex-b: the key frame keeps SPS and PPS in front of the IDR slice", frames.Count > 0 && Regex.IsMatch(frames[0], "^0*1" + "67010203" + "0*1" + "6804" + "0*1" + "6509090909$"), frames.Count > 0 ? frames[0] : "none");
+            frames.Clear(); keys.Clear();
+            var an2 = new CsAnnexB(); an2.OnFrame = an.OnFrame;
+            an2.Feed(all, all.Length);
+            Ok("annex-b: the same bytes in one chunk give the same frames", frames.Count == 3);
+
+            // packets: a 3000-byte frame into 3 packets of the Cast format, decryptable, with a sender report next to them
+            var recv = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork, System.Net.Sockets.SocketType.Dgram, System.Net.Sockets.ProtocolType.Udp);
+            recv.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            recv.ReceiveTimeout = 2000;
+            var snd = new CsSender();
+            CsStream vs = CsSender.NewStream("video", 1, false, 96, 90000);
+            vs.RecvSsrc = vs.Ssrc + 1;
+            snd.Streams = new[] { vs };
+            snd.Open("127.0.0.1", ((IPEndPoint)recv.LocalEndPoint).Port);
+            var frame = new byte[3000];
+            new Random(5).NextBytes(frame);
+            snd.SendFrame(vs, frame, frame.Length, true, 1.0);
+            var pk = new List<byte[]>();
+            EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+            var buf = new byte[2000];
+            try { for (int i = 0; i < 3; i++) { int n = recv.ReceiveFrom(buf, ref from); var c = new byte[n]; Array.Copy(buf, c, n); pk.Add(c); } } catch { }
+            Ok("cast streaming: a 3000-byte frame goes out as 3 packets", pk.Count == 3 && pk[0].Length == CsSender.MaxPacket && pk[2].Length < CsSender.MaxPacket, pk.Count + " packets");
+            if (pk.Count == 3)
+            {
+                byte[] p0 = pk[0], p2 = pk[2];
+                uint ssrc = (uint)((p0[8] << 24) | (p0[9] << 16) | (p0[10] << 8) | p0[11]);
+                Ok("cast streaming: RTP header (V=2, marker only on the last packet, payload type 96, our SSRC)", p0[0] == 0x80 && (p0[1] & 0x80) == 0 && (p0[1] & 0x7F) == 96 && (p2[1] & 0x80) != 0 && ssrc == vs.Ssrc);
+                Ok("cast streaming: sequence numbers count up", (ushort)(((pk[1][2] << 8) | pk[1][3]) - ((p0[2] << 8) | p0[3])) == 1 && (ushort)(((p2[2] << 8) | p2[3]) - ((pk[1][2] << 8) | pk[1][3])) == 1);
+                Ok("cast streaming: Cast header: key frame + has-reference bits, frame id 0, packet ids 0/1/2, max packet id 2, reference = itself",
+                    p0[12] == 0xC0 && p0[13] == 0 && p0[14] == 0 && p0[15] == 0 && p0[16] == 0 && p0[17] == 2 && p0[18] == 0 && pk[1][15] == 1 && p2[15] == 2 && p2[17] == 2);
+                var enc = new List<byte>();
+                foreach (byte[] q in pk) enc.AddRange(q.Skip(CsSender.HeaderSize));
+                byte[] back = CsCrypto.Crypt(CsCrypto.Ecb(vs.Key), vs.Mask, 0, enc.ToArray(), enc.Count);
+                Ok("cast streaming: the payload is encrypted and decrypts to the frame", enc.Count == 3000 && !enc.ToArray().SequenceEqual(frame) && back.SequenceEqual(frame));
+                uint ts = (uint)((p0[4] << 24) | (p0[5] << 16) | (p0[6] << 8) | p0[7]);
+                Ok("cast streaming: RTP timestamp = base + capture time x 90000", ts == unchecked(vs.RtpBase + 90000));
+                // second frame: a delta frame references the one before it
+                snd.SendFrame(vs, new byte[10], 10, false, 1.033);
+                int n2 = recv.ReceiveFrom(buf, ref from);
+                Ok("cast streaming: the next delta frame is frame 1, no key bit, references frame 0", buf[12] == 0x40 && buf[13] == 1 && buf[18] == 0 && n2 == CsSender.HeaderSize + 10);
+                // a sender report
+                snd.SendReports();
+                int n3 = recv.ReceiveFrom(buf, ref from);
+                Ok("cast streaming: sender report (type 200, 6 words, our SSRC, packet count 4)", n3 == 28 && buf[0] == 0x80 && buf[1] == 200 && buf[3] == 6 && (uint)((buf[4] << 24) | (buf[5] << 16) | (buf[6] << 8) | buf[7]) == vs.Ssrc && buf[23] == 4);
+                // the receiver asks for packet 1 of frame 0 (NACK) and a key frame (PLI)
+                var fb = new List<byte>();
+                fb.AddRange(new byte[] { 0x8F, 206, 0, 0 });
+                fb.AddRange(new byte[] { (byte)(vs.RecvSsrc >> 24), (byte)(vs.RecvSsrc >> 16), (byte)(vs.RecvSsrc >> 8), (byte)vs.RecvSsrc });
+                fb.AddRange(new byte[] { (byte)(vs.Ssrc >> 24), (byte)(vs.Ssrc >> 16), (byte)(vs.Ssrc >> 8), (byte)vs.Ssrc });
+                fb.AddRange(Encoding.ASCII.GetBytes("CAST"));
+                fb.AddRange(new byte[] { 0xFF, 1, 0, 200 });       // checkpoint -1 (255), one loss field, delay 200
+                fb.AddRange(new byte[] { 0, 0, 1, 0 });            // frame 0, packet 1, no further bits
+                fb[3] = (byte)((fb.Count - 4) / 4);
+                bool gotPli = false; snd.PictureLoss = delegate { gotPli = true; };
+                recv.SendTo(fb.ToArray(), from);
+                var pli = new List<byte>(new byte[] { 0x81, 206, 0, 2 });
+                pli.AddRange(new byte[] { (byte)(vs.RecvSsrc >> 24), (byte)(vs.RecvSsrc >> 16), (byte)(vs.RecvSsrc >> 8), (byte)vs.RecvSsrc });
+                pli.AddRange(new byte[] { (byte)(vs.Ssrc >> 24), (byte)(vs.Ssrc >> 16), (byte)(vs.Ssrc >> 8), (byte)vs.Ssrc });
+                recv.SendTo(pli.ToArray(), from);
+                int n4 = 0; try { n4 = recv.ReceiveFrom(buf, ref from); } catch { }
+                Ok("cast streaming: a NACK for packet 1 of frame 0 resends exactly that packet, byte for byte", n4 == pk[1].Length && buf.Take(n4).SequenceEqual(pk[1]), "n=" + n4);
+                var sw = Stopwatch.StartNew(); while (!gotPli && sw.ElapsedMilliseconds < 1500) Thread.Sleep(20);
+                Ok("cast streaming: a picture loss indication reaches the pipeline", gotPli);
+                Ok("cast streaming: the sender counts the NACK and the retransmit", vs.Nacks == 1 && vs.Retransmits == 1 && vs.Plis == 1, vs.Nacks + "/" + vs.Retransmits + "/" + vs.Plis);
+            }
+            snd.Close(); recv.Close();
+
+            // the offer
+            var tv0 = new CastTv(); tv0.Id = "x"; tv0.Name = "t"; tv0.Host = "127.0.0.1"; tv0.Port = 9;
+            var os = new CastSession(tv0, CastWin.ForScreen());
+            os.TargetDelayMs = 250;
+            CsStream a0 = CsSender.NewStream("audio", 0, true, 127, 48000), v0 = CsSender.NewStream("video", 1, false, 96, 90000);
+            string oj = os.OfferJson(a0, v0, 1920, 1080);
+            var od = new System.Web.Script.Serialization.JavaScriptSerializer().DeserializeObject(oj) as Dictionary<string, object>;
+            var offer = od != null ? od["offer"] as Dictionary<string, object> : null;
+            var list = offer != null ? ((System.Collections.IEnumerable)offer["supportedStreams"]).Cast<object>().Select(x => (Dictionary<string, object>)x).ToList() : new List<Dictionary<string, object>>();
+            Ok("offer: valid JSON, castMode mirroring, an audio stream (opus, index 0) and a video stream (h264, index 1)",
+                od != null && (string)od["type"] == "OFFER" && (string)offer["castMode"] == "mirroring" && list.Count == 2 && (string)list[0]["codecName"] == "opus" && (string)list[1]["codecName"] == "h264" && Convert.ToInt32(list[0]["index"]) == 0 && Convert.ToInt32(list[1]["index"]) == 1, oj);
+            Ok("offer: SSRC ranges (audio 1..50000, video 50001..100000), 128-bit hex keys and masks, target delay 250, timebases", list.Count == 2
+                && Convert.ToInt32(list[0]["ssrc"]) <= 50000 && Convert.ToInt32(list[1]["ssrc"]) > 50000 && ((string)list[0]["aesKey"]).Length == 32 && ((string)list[1]["aesIvMask"]).Length == 32
+                && Convert.ToInt32(list[1]["targetDelay"]) == 250 && (string)list[0]["timeBase"] == "1/48000" && (string)list[1]["timeBase"] == "1/90000" && Convert.ToInt32(list[0]["rtpPayloadType"]) == 127);
+
+            // a whole session against the fake receiver: OFFER -> ANSWER -> encrypted H.264 + Opus over UDP -> decrypted and parsed by ffprobe
+            string ffmpeg = CastFfmpeg.Find();
+            string ffprobe = ffmpeg == null ? null : Path.Combine(Path.GetDirectoryName(ffmpeg), "ffprobe.exe");
+            string certDir = Environment.GetEnvironmentVariable("BF_CAST_CERT");
+            string py = Where("py.exe") ?? Where("python.exe");
+            if (ffmpeg == null || ffprobe == null || !File.Exists(ffprobe) || certDir == null || !File.Exists(Path.Combine(certDir, "c.pem")) || py == null)
+            {
+                Skip("mirroring session against the fake receiver", "need ffmpeg+ffprobe, python (with cryptography) and a test certificate (run tools\\test.cmd)");
+                return;
+            }
+            int before = Ffmpegs();
+            string prev = CastSession.Engine;
+            CastSession.Engine = "mirror";
+            try
+            {
+                Fake f = StartFake(certDir, py, ffprobe, "--mirror --fetch 5 --drop-packet 30 --pli-after 3");
+                if (f == null) { Ok("fake receiver (mirror) started", false); return; }
+                var tv = new CastTv(); tv.Id = "fake"; tv.Name = "Fake TV"; tv.Host = "127.0.0.1"; tv.Port = f.Port; tv.Caps = 5;
+                var s = new CastSession(tv, CastWin.ForScreen());
+                s.TestVideo = "testsrc2=size=640x360:rate=30"; s.MirrorKindForced = true; s.MirrorTestAudio = "sine=frequency=440:sample_rate=48000"; s.MirrorKbps = 2000;
+                var states = new List<string>();
+                s.OnState = delegate (CastSession x, string st, string m) { lock (states) states.Add(st); };
+                s.Start();
+                bool casting = WaitState(s, "casting", 25000);
+                Ok("mirror session: reaches 'casting' against the fake receiver", casting, s.State + " " + s.Message + " " + s.Note);
+                Ok("mirror session: the engine used is the mirroring one (not the stream, not Chrome)", s.EngineUsed == "mirror", s.EngineUsed);
+                Ok("mirror session: the receiver saw LAUNCH of Chrome Mirroring (0F5096E8) and an OFFER with every field it reads", f.Has("MSG receiver LAUNCH") && f.Has("MSG webrtc OFFER") && (f.Find("OFFER streams=2") ?? "").Contains(" ok "), f.Find("OFFER") ?? "none");
+                Ok("mirror session: every message decoded by the independent protobuf reader", f.Has("PB ok") && !f.Has("PB BAD"));
+                Ok("mirror session: sender reports arrive for both streams", f.WaitFor("SR audio", 8000) && f.WaitFor("SR video", 4000));
+                Ok("mirror session: decrypted video frames are Annex-B, the first is a key frame", f.WaitFor("FRAME video 0 key", 8000) && (f.Find("FRAME video 0 key") ?? "").Contains("annexb"), f.Find("FRAME video 0") ?? "none");
+                Ok("mirror session: audio frames arrive (Opus, key frames)", f.WaitFor("FRAME audio 0 key", 8000), f.Find("FRAME audio") ?? "none");
+                Ok("mirror session: a dropped video packet is NACKed by the receiver and sent again", f.WaitFor("DROPPED video packet", 8000) && f.WaitFor("NACK video", 4000) && s.Snd != null && s.Snd.Streams.Any(x => x.Name == "video" && x.Retransmits > 0), f.Find("NACK") ?? "no nack");
+                Ok("mirror session: a picture loss indication makes the next frame a key frame again", f.WaitFor("PLI-SENT", 8000) && s.Snd.Streams.Any(x => x.Name == "video" && x.Plis > 0));
+                Thread.Sleep(2500);
+                var vst = s.Snd.Streams.First(x => x.Name == "video"); var ast = s.Snd.Streams.First(x => x.Name == "audio");
+                Ok("mirror session: the receiver's checkpoints reach the sender (acks come back)", vst.Checkpoint + 10 >= vst.NextFrame && ast.Checkpoint + 10 >= ast.NextFrame, "video " + vst.Checkpoint + "/" + vst.NextFrame + " audio " + ast.Checkpoint + "/" + ast.NextFrame);
+                Ok("mirror session: ffmpeg runs (video + audio) while casting", Ffmpegs() >= before + 2, Ffmpegs() + " vs " + before);
+                s.Stop(true);
+                Ok("mirror session: Stop -> 'stopped', both ffmpegs gone, the TV told to quit its app", s.State == "stopped" && WaitGone(before, 4000) && f.WaitFor("STOP sess-2", 3000), s.State + " " + Ffmpegs());
+                string h264 = Path.Combine(f.Dir, "mirror.h264");
+                string probe = FfCapture(ffprobe, "-v error -count_frames -select_streams v:0 -show_entries stream=codec_name,width,height,nb_read_frames -of csv=p=0 \"" + h264 + "\"", 20000).Trim();
+                Ok("mirror session: what the receiver decrypted is a valid H.264 stream (640x360, many frames)", probe.StartsWith("h264,640,360,") && int.Parse(probe.Split(',')[3]) > 60, probe);
+                f.Kill();
+
+                // no receiver app: a TV that refuses the mirroring app -> the mirroring engine reports it and the session carries on with the stream engine
+                f = StartFake(certDir, py, ffprobe, "--fetch 3 --max-conns 2");   // no --mirror: LAUNCH 0F5096E8 is answered with NOT_FOUND
+                tv.Port = f.Port;
+                var s2 = new CastSession(tv, CastWin.ForScreen());
+                s2.TestVideo = "testsrc2=size=320x180:rate=30"; s2.MirrorKindForced = true; s2.MirrorTestAudio = "sine=frequency=440:sample_rate=48000";
+                s2.Start();
+                Ok("mirror session: a TV without the mirroring app falls back to the stream engine, which then casts", WaitState(s2, "casting", 30000) && s2.EngineUsed == "stream" && s2.Note.Length > 0, s2.State + " " + s2.EngineUsed + " " + s2.Note + " " + s2.Message);
+                s2.Stop(true);
+                Ok("mirror session: ...and nothing is left running", WaitGone(before, 4000));
+                f.Kill();
+            }
+            finally { CastSession.Engine = prev; }
+        }
+
+        static string FfCapture(string exe, string args, int ms) { return CastFfmpeg.RunCapture(exe, args, ms); }
+
         static void SessionTests()
         {
             string ffmpeg = CastFfmpeg.Find();
@@ -677,7 +870,7 @@ namespace BatteryFloat
             Directory.CreateDirectory(root);
             Environment.SetEnvironmentVariable("FAKE_CHROME_PY", py);
             string saved = CastSession.Engine;
-            CastSession.Engine = "auto";
+            CastSession.Engine = "chrome";
             try
             {
                 var tv = new CastTv(); tv.Id = "fake"; tv.Name = "Fake TV"; tv.Host = "127.0.0.1"; tv.Port = 9; tv.Caps = 5;

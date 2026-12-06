@@ -28,6 +28,7 @@ using System.Diagnostics;
 using System.Linq;
 using System.Globalization;
 using System.Net;
+using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Web.Script.Serialization;
 using System.Drawing;
@@ -875,7 +876,7 @@ namespace BatteryFloat
                     if (k == "autostart") s.Autostart = v != "0";
                     else if (k == "hidefullscreen") s.HideFullscreen = v != "0";
                     else if (k == "cast") s.Cast = !(v == "off" || v == "0" || v == "false" || v == "no");
-                    else if (k == "cast_engine") s.CastEngine = v == "stream" || v == "ffmpeg" ? "stream" : "auto";
+                    else if (k == "cast_engine") s.CastEngine = v == "stream" || v == "ffmpeg" ? "stream" : v == "chrome" ? "chrome" : v == "mirror" ? "mirror" : "auto";
                     else if (k == "restore_pending") s.RestorePending = v == "1";
                     else if (k == "lid_scheme") s.LidScheme = v;
                     else if (k == "lid_ac" && int.TryParse(v, out n)) s.LidAc = n;
@@ -5172,6 +5173,73 @@ namespace BatteryFloat
             return a;
         }
 
+        // ---- the mirroring engine's video: ddagrab (the screen, or a window as its area of it) -> a hardware or software H.264 encoder
+        // -> Annex-B on stdout with an access-unit delimiter in front of every frame (CsAnnexB cuts the stream there).
+        static int EvenInt(int v) { return Math.Max(16, v / 2 * 2); }
+
+        public static List<string> BuildMirrorVideo(CastTarget t, string kind, string testVideo, int fps, int kbps, int gop, out int outW, out int outH)
+        {
+            var a = new List<string> { "-hide_banner", "-loglevel", "warning", "-nostdin", "-fflags", "+nobuffer", "-flags", "+low_delay" };
+            string src, vf = null;
+            int w, h;
+            if (testVideo != null)
+            {
+                a.Add("-re");
+                src = testVideo;
+                w = 1280; h = 720;
+                Match m = Regex.Match(testVideo, @"size=(\d+)x(\d+)");
+                if (m.Success) { w = int.Parse(m.Groups[1].Value); h = int.Parse(m.Groups[2].Value); }
+                vf = "format=" + (kind == "x264" ? "yuv420p" : "nv12");
+            }
+            else
+            {
+                string g = "ddagrab=output_idx=" + (t.Screen ? 0 : t.Monitor) + ":framerate=" + fps + ":draw_mouse=1";
+                if (!t.Screen && t.HasRect)
+                {
+                    g += ":video_size=" + EvenSize(t.W) + "x" + EvenSize(t.H) + ":offset_x=" + Math.Max(0, t.X) + ":offset_y=" + Math.Max(0, t.Y);
+                    w = EvenInt(t.W); h = EvenInt(t.H);
+                }
+                else { w = EvenInt(t.ScreenW > 0 ? t.ScreenW : 1920); h = EvenInt(t.ScreenH > 0 ? t.ScreenH : 1080); }
+                // the TV's display is a fixed 16:9 ("scaling":"sender" in its answer): the picture goes onto a 16:9 canvas, black bars where it is not
+                int cw = w, ch = h;
+                if (w * 9 > h * 16) ch = EvenInt((int)Math.Ceiling(w * 9 / 16.0)); else cw = EvenInt((int)Math.Ceiling(h * 16 / 9.0));
+                double f = Math.Min(1.0, Math.Min(1920.0 / cw, 1080.0 / ch));
+                int ow = f < 1.0 ? EvenInt((int)(w * f)) : w, oh = f < 1.0 ? EvenInt((int)(h * f)) : h;
+                if (f < 1.0) { cw = EvenInt((int)(cw * f)); ch = EvenInt((int)(ch * f)); }
+                bool scaled = ow != w || oh != h, padded = cw != ow || ch != oh;
+                string pad = padded ? ",pad=" + cw + ":" + ch + ":(ow-iw)/2:(oh-ih)/2:color=black" : "";
+                src = g;
+                if (kind == "qsv-hw")
+                    // scaling and the colour conversion on the GPU; only when bars are needed does the (small, NV12) picture cross to the CPU and back
+                    vf = "hwmap=derive_device=qsv,vpp_qsv=" + (scaled ? "w=" + ow + ":h=" + oh + ":" : "") + "format=nv12" + (padded ? ",hwdownload,format=nv12" + pad : "");
+                else
+                    vf = "hwdownload,format=bgra" + (scaled ? ",scale=" + ow + ":" + oh + ":flags=fast_bilinear" : "") + pad + ",format=" + (kind == "x264" ? "yuv420p" : "nv12");
+                w = cw; h = ch;
+            }
+            outW = w; outH = h;
+            a.AddRange(new[] { "-f", "lavfi", "-i", src });
+            if (vf != null) a.AddRange(new[] { "-vf", vf });
+            a.AddRange(new[] { "-fps_mode", "cfr", "-r", fps.ToString() });
+            string K = kbps + "k", B = Math.Max(500, kbps / 3) + "k", G = gop.ToString();
+            if (kind == "nvenc") a.AddRange(new[] { "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-profile:v", "main", "-bf", "0", "-rc", "cbr", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G });
+            else if (kind == "amf") a.AddRange(new[] { "-c:v", "h264_amf", "-usage", "ultralowlatency", "-profile:v", "main", "-bf", "0", "-rc", "cbr", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G });
+            else if (kind == "qsv-hw" || kind == "qsv-sw") a.AddRange(new[] { "-c:v", "h264_qsv", "-preset", "veryfast", "-profile:v", "main", "-bf", "0", "-look_ahead", "0", "-async_depth", "1", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G });
+            else a.AddRange(new[] { "-c:v", "libx264", "-preset", "ultrafast", "-tune", Environment.GetEnvironmentVariable("BF_TUNE") ?? "zerolatency", "-profile:v", Environment.GetEnvironmentVariable("BF_PROFILE") ?? "main", "-bf", "0", "-sc_threshold", "0", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G, "-keyint_min", G, "-x264-params", Environment.GetEnvironmentVariable("BF_X264") ?? "repeat-headers=1" });
+            a.AddRange(new[] { "-bsf:v", "dump_extra=freq=keyframe,h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "pipe:1" });
+            return a;
+        }
+
+        // PCM from stdin (or a lavfi test tone) -> 20 ms Opus packets, sent as RTP to a loopback port
+        public static List<string> BuildMirrorAudio(int rate, int channels, bool isFloat, string testAudio, int port)
+        {
+            var a = new List<string> { "-hide_banner", "-loglevel", "warning", "-fflags", "+nobuffer", "-flags", "+low_delay", "-probesize", "32", "-analyzeduration", "0" };
+            if (testAudio != null) a.AddRange(new[] { "-re", "-f", "lavfi", "-i", testAudio });
+            else a.AddRange(new[] { "-f", isFloat ? "f32le" : "s16le", "-ar", rate.ToString(), "-ac", channels.ToString(), "-i", "pipe:0" });
+            a.AddRange(new[] { "-af", "aresample=48000", "-ac", "2", "-c:a", "libopus", "-b:a", "128k", "-application", "lowdelay", "-frame_duration", "20", "-vbr", "off",
+                "-flush_packets", "1", "-f", "rtp", "-rtpflags", "skip_rtcp", "-payload_type", "97", "rtp://127.0.0.1:" + port });
+            return a;
+        }
+
         static List<string> EncoderArgs(FfOpts o)
         {
             string gop = o.Fps.ToString();
@@ -5805,6 +5873,609 @@ namespace BatteryFloat
         }
     }
 
+    // ---------------------------------------------------------------- Cast Streaming: the protocol Chrome's "Mirroring" speaks
+    //
+    // A TV's "Chrome Mirroring" receiver app (0F5096E8) takes, over the normal Cast connection, an OFFER (what streams the sender
+    // will send, with an AES key per stream) and answers with a UDP port. The sender then sends RTP-like packets of encoded
+    // frames (H.264 + Opus), each frame AES-CTR encrypted, plus an RTCP sender report every 0.5 s mapping RTP time to NTP time.
+    // The receiver plays every frame at (its capture time + the target delay), so audio and video that are stamped with the
+    // same clock stay in lip-sync and the delay is a fixed, chosen number. Wire formats follow Open Screen's cast/streaming
+    // (rtp_packetizer.cc, frame_crypto.cc, compound_rtcp_parser.cc, offer / answer messages).
+
+    static class CsCrypto
+    {
+        // AES-128-CTR as the receiver does it: the counter block is 8 zero bytes + the frame id (low 32 bits, big endian) + 4
+        // zero bytes, XOR the stream's iv mask; the whole block counts up as one big-endian number, one step per 16 bytes.
+        public static byte[] Nonce(byte[] ivMask, uint frameId)
+        {
+            var n = new byte[16];
+            n[8] = (byte)(frameId >> 24); n[9] = (byte)(frameId >> 16); n[10] = (byte)(frameId >> 8); n[11] = (byte)frameId;
+            for (int i = 0; i < 16; i++) n[i] ^= ivMask[i];
+            return n;
+        }
+
+        public static byte[] Crypt(ICryptoTransform ecb, byte[] ivMask, uint frameId, byte[] data, int len)
+        {
+            int blocks = (len + 15) / 16;
+            var ctr = new byte[Math.Max(1, blocks) * 16];
+            byte[] c = Nonce(ivMask, frameId);
+            for (int b = 0; b < blocks; b++)
+            {
+                System.Buffer.BlockCopy(c, 0, ctr, b * 16, 16);
+                for (int k = 15; k >= 0; k--) { if (++c[k] != 0) break; }
+            }
+            byte[] ks;
+            lock (ecb) ks = ecb.TransformFinalBlock(ctr, 0, blocks * 16);
+            var o = new byte[len];
+            for (int i = 0; i < len; i++) o[i] = (byte)(data[i] ^ ks[i]);
+            return o;
+        }
+
+        public static ICryptoTransform Ecb(byte[] key)
+        {
+            var aes = Aes.Create();
+            aes.Mode = CipherMode.ECB; aes.Padding = PaddingMode.None; aes.Key = key;
+            return aes.CreateEncryptor();
+        }
+
+        public static string Hex(byte[] b) { var sb = new StringBuilder(); foreach (byte x in b) sb.Append(x.ToString("x2")); return sb.ToString(); }
+    }
+
+    // Splits an Annex-B H.264 byte stream (ffmpeg -f h264 with an access unit delimiter in front of every frame) into frames.
+    // A frame is complete when the next delimiter arrives (one frame interval later); the delimiter itself is dropped.
+    sealed class CsAnnexB
+    {
+        byte[] buf = new byte[1 << 20];
+        int len, scan;
+        public Action<byte[], int, bool> OnFrame;   // data (start codes, SPS/PPS/SEI/slices), length, is an IDR frame
+        public long Frames;
+
+        public void Feed(byte[] b, int n)
+        {
+            if (len + n > buf.Length) Array.Resize(ref buf, Math.Max(buf.Length * 2, len + n));
+            System.Buffer.BlockCopy(b, 0, buf, len, n);
+            len += n;
+            while (true)
+            {
+                int a = FindAud(0);
+                if (a < 0) { if (len > 3) { Shift(len - 3); } scan = 0; return; }
+                if (a > 1) { Shift(a); scan = 0; continue; }   // junk before the first delimiter
+                int next = FindAud(Math.Max(a + 4, scan));
+                if (next < 0) { scan = Math.Max(a + 4, len - 3); return; }
+                Emit(a, next);
+            }
+        }
+
+        int FindAud(int from)
+        {
+            for (int i = from; i + 3 < len; i++)
+                if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 && (buf[i + 3] & 0x1F) == 9) return i;
+            return -1;
+        }
+
+        void Shift(int from)
+        {
+            System.Buffer.BlockCopy(buf, from, buf, 0, len - from);
+            len -= from;
+        }
+
+        // frame = buf[start .. end): [00] 00 00 01 09 xx  NALs...  [00]
+        void Emit(int start, int next)
+        {
+            int e = next;
+            while (e > start && buf[e - 1] == 0) e--;   // the zero before the next 3-byte start code
+            // skip the delimiter: start code (3) + header (1) + payload (1+)
+            int p = start + 4;
+            int t = -1;
+            for (int i = p; i + 2 < e; i++) if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) { t = i; break; }
+            if (t >= 0 && e > t)
+            {
+                bool key = false;
+                for (int i = t; i + 3 < e; i++)
+                    if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) { int nt = buf[i + 3] & 0x1F; if (nt == 5) key = true; i += 3; }
+                var f = new byte[e - t];
+                System.Buffer.BlockCopy(buf, t, f, 0, f.Length);
+                Frames++;
+                Action<byte[], int, bool> cb = OnFrame;
+                if (cb != null) cb(f, f.Length, key);
+            }
+            Shift(next);
+            scan = 0;
+        }
+    }
+
+    // One stream (audio or video) of a Cast Streaming session: ids, key, packetizer state, a short history for retransmits
+    sealed class CsStream
+    {
+        public string Name;
+        public uint Ssrc, RecvSsrc;
+        public int PayloadType, Rate, Index;
+        public byte[] Key, Mask;
+        public ICryptoTransform Ecb;
+        public uint RtpBase;
+        public ushort Seq;
+        public uint NextFrame;
+        public long Packets, Octets, Frames, Retransmits, Nacks, Plis;
+        public readonly object Lock = new object();
+        public readonly SortedDictionary<uint, byte[][]> Sent = new SortedDictionary<uint, byte[][]>();
+        public bool Started;
+        public double FirstSent, FirstCap;
+        // from the receiver's log: how late (+) or early (-) each frame was played out against its ideal time, in ms
+        public int PlayN; public double PlaySum, PlayMax = -9999, PlayMin = 9999;
+        public readonly List<int> PlayLog = new List<int>();
+        public uint Checkpoint;
+        public int ReceiverDelay;
+        public long LastRetx;      // stopwatch ms of the last retransmit of anything
+    }
+
+    // The UDP side: packets out (paced), sender reports out, the receiver's RTCP in.
+    sealed class CsSender
+    {
+        public const int MaxPacket = 1400, HeaderSize = 19;
+        public CsStream[] Streams = new CsStream[0];
+        public Action<string> Trace;
+        public Action PictureLoss;           // the receiver asks for a key frame
+        public volatile bool Dead;
+        public DateTime LastRx = DateTime.UtcNow;
+        public long RxPackets;
+        public string LastAudioFb = "";
+        public double OpenedAt;
+        public readonly Dictionary<string, double> RtcpFirst = new Dictionary<string, double>();
+        public readonly List<string> FrameDbg = new List<string>();
+        public readonly Dictionary<string, int> RtcpSeen = new Dictionary<string, int>();
+        public readonly Dictionary<string, string> RtcpSample = new Dictionary<string, string>();
+        Socket sock;
+        IPEndPoint dest;
+        readonly Stopwatch clock = Stopwatch.StartNew();
+        double ntpAtZero;
+        Thread srThread, rxThread;
+        static readonly Random rnd = new Random();
+
+        public double Now { get { return clock.Elapsed.TotalSeconds; } }
+
+        public static byte[] RandomBytes(int n) { var b = new byte[n]; using (var r = RandomNumberGenerator.Create()) r.GetBytes(b); return b; }
+
+        public static CsStream NewStream(string name, int index, bool audio, int payloadType, int rate)
+        {
+            var s = new CsStream();
+            s.Name = name; s.Index = index; s.PayloadType = payloadType; s.Rate = rate;
+            lock (rnd) s.Ssrc = (uint)(audio ? rnd.Next(1, 50001) : rnd.Next(50001, 100001));
+            s.Key = RandomBytes(16); s.Mask = RandomBytes(16);
+            s.Ecb = CsCrypto.Ecb(s.Key);
+            lock (rnd) { s.RtpBase = (uint)rnd.Next(); s.Seq = (ushort)rnd.Next(0, 65536); }
+            return s;
+        }
+
+        public void Open(string host, int port)
+        {
+            if (CastLink.LoopbackOnly && host != "127.0.0.1") throw new CastError("selftest: refusing to stream to " + host);
+            dest = new IPEndPoint(IPAddress.Parse(host), port);
+            sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            sock.Bind(new IPEndPoint(IPAddress.Any, 0));
+            sock.SendBufferSize = 1 << 20; sock.ReceiveBufferSize = 1 << 20;
+            try { sock.DontFragment = false; } catch { }
+            try { sock.SetSocketOption(SocketOptionLevel.IP, SocketOptionName.TypeOfService, 0xB8); } catch { }   // EF: Wi-Fi voice class, best effort
+            // NTP time (seconds since 1900) at clock zero; only differences matter to the receiver
+            ntpAtZero = (DateTime.UtcNow - new DateTime(1900, 1, 1, 0, 0, 0, DateTimeKind.Utc)).TotalSeconds;
+            LastRx = DateTime.UtcNow; OpenedAt = Now;
+            rxThread = new Thread(RxLoop); rxThread.IsBackground = true; rxThread.Name = "cs-rx"; rxThread.Start();
+            srThread = new Thread(SrLoop); srThread.IsBackground = true; srThread.Name = "cs-sr"; srThread.Start();
+        }
+
+        public void Close()
+        {
+            Dead = true;
+            try { if (sock != null) sock.Close(); } catch { }
+        }
+
+        public uint RtpAt(CsStream s, double sec) { return unchecked(s.RtpBase + (uint)(long)(sec * s.Rate)); }
+
+        void Raw(byte[] p) { try { sock.SendTo(p, dest); } catch { } }
+
+        // one encoded frame: encrypt, cut into packets, send (a big frame is paced so it does not hit the Wi-Fi as one burst)
+        public void SendFrame(CsStream s, byte[] data, int len, bool key, double captureSec)
+        {
+            lock (s.Lock)
+            {
+                uint fid = s.NextFrame++;
+                uint refId = key || fid == 0 ? fid : fid - 1;
+                uint ts = RtpAt(s, captureSec);
+                if (s.Name == "audio") lock (FrameDbg) if (FrameDbg.Count < 3000) FrameDbg.Add(string.Format("fid {0} cap {1:0.000} now {2:0.000} len {3} ts {4}", fid, captureSec, Now, len, ts));
+                byte[] enc = CsCrypto.Crypt(s.Ecb, s.Mask, fid, data, len);
+                int maxPayload = MaxPacket - HeaderSize;
+                int n = Math.Max(1, (len + maxPayload - 1) / maxPayload);
+                var pk = new byte[n][];
+                for (int i = 0; i < n; i++)
+                {
+                    int off = i * maxPayload, c = Math.Min(maxPayload, len - off);
+                    var p = new byte[HeaderSize + Math.Max(0, c)];
+                    p[0] = 0x80;
+                    p[1] = (byte)((i == n - 1 ? 0x80 : 0) | s.PayloadType);
+                    ushort sq = unchecked(s.Seq++);
+                    p[2] = (byte)(sq >> 8); p[3] = (byte)sq;
+                    p[4] = (byte)(ts >> 24); p[5] = (byte)(ts >> 16); p[6] = (byte)(ts >> 8); p[7] = (byte)ts;
+                    p[8] = (byte)(s.Ssrc >> 24); p[9] = (byte)(s.Ssrc >> 16); p[10] = (byte)(s.Ssrc >> 8); p[11] = (byte)s.Ssrc;
+                    p[12] = (byte)((key ? 0x80 : 0) | 0x40);       // key frame, has a reference frame id, no extensions
+                    p[13] = (byte)fid;
+                    p[14] = (byte)(i >> 8); p[15] = (byte)i;
+                    p[16] = (byte)((n - 1) >> 8); p[17] = (byte)(n - 1);
+                    p[18] = (byte)refId;
+                    if (c > 0) System.Buffer.BlockCopy(enc, off, p, HeaderSize, c);
+                    pk[i] = p;
+                }
+                s.Sent[fid] = pk;
+                while (s.Sent.Count > 90) { uint old = s.Sent.Keys.First(); s.Sent.Remove(old); }
+                if (!s.Started) { s.FirstSent = Now; s.FirstCap = captureSec; }
+                s.Started = true; s.Frames++;
+                long t0 = Stopwatch.GetTimestamp();
+                for (int i = 0; i < n; i++)
+                {
+                    Raw(pk[i]);
+                    s.Packets++; s.Octets += pk[i].Length - HeaderSize;
+                    if (n > 24 && i % 8 == 7)   // pacing: about 8 packets (11 kB) per 0.25 ms = 350 Mbit/s at most, spread large frames out
+                    {
+                        long until = t0 + (long)((i + 1) / 8 * 0.00025 * Stopwatch.Frequency);
+                        while (Stopwatch.GetTimestamp() < until) Thread.SpinWait(50);
+                    }
+                }
+            }
+        }
+
+        void SrLoop()
+        {
+            while (!Dead)
+            {
+                Thread.Sleep(500);
+                try { SendReports(); } catch { }
+            }
+        }
+
+        public void SendReports()
+        {
+            foreach (CsStream s in Streams)
+            {
+                double now = Now;
+                var p = new byte[28];
+                p[0] = 0x80; p[1] = 200; p[2] = 0; p[3] = 6;
+                Put32(p, 4, s.Ssrc);
+                double ntp = ntpAtZero + now;
+                uint sec = (uint)Math.Floor(ntp);
+                uint frac = (uint)((ntp - Math.Floor(ntp)) * 4294967296.0);
+                Put32(p, 8, sec); Put32(p, 12, frac);
+                Put32(p, 16, RtpAt(s, now));
+                Put32(p, 20, (uint)s.Packets); Put32(p, 24, (uint)s.Octets);
+                Raw(p);
+            }
+        }
+
+        static void Put32(byte[] b, int o, uint v) { b[o] = (byte)(v >> 24); b[o + 1] = (byte)(v >> 16); b[o + 2] = (byte)(v >> 8); b[o + 3] = (byte)v; }
+        static uint Get32(byte[] b, int o) { return (uint)((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]); }
+
+        void RxLoop()
+        {
+            var buf = new byte[2048];
+            while (!Dead)
+            {
+                try
+                {
+                    EndPoint from = new IPEndPoint(IPAddress.Any, 0);
+                    int n = sock.ReceiveFrom(buf, ref from);
+                    if (n < 8) continue;
+                    if (!((IPEndPoint)from).Address.Equals(dest.Address)) continue;
+                    LastRx = DateTime.UtcNow; RxPackets++;
+                    HandleRtcp(buf, n);
+                }
+                catch (Exception) { if (Dead) return; Thread.Sleep(5); }
+            }
+        }
+
+        CsStream ByRecv(uint ssrc) { foreach (CsStream s in Streams) if (s.RecvSsrc == ssrc) return s; return null; }
+        CsStream BySender(uint ssrc) { foreach (CsStream s in Streams) if (s.Ssrc == ssrc) return s; return null; }
+
+        public void HandleRtcp(byte[] b, int n)
+        {
+            int i = 0;
+            while (i + 4 <= n)
+            {
+                int pt = b[i + 1], sub = b[i] & 0x1F, plen = ((b[i + 2] << 8) | b[i + 3]) * 4;
+                if ((b[i] >> 6) != 2 || i + 4 + plen > n) return;
+                int p = i + 4, end = p + plen;
+                lock (RtcpSeen)
+                {
+                    string kk = pt + "/" + sub;
+                    if (!RtcpFirst.ContainsKey(kk)) RtcpFirst[kk] = Now;
+                    int c; RtcpSeen.TryGetValue(kk, out c); RtcpSeen[kk] = c + 1;
+                    if (c < 2) { var hx = new StringBuilder(); for (int z = i; z < Math.Min(end, i + 64); z++) hx.Append(b[z].ToString("x2")); RtcpSample[kk + "#" + c] = hx.ToString(); }
+                }
+                if (pt == 206 && sub == 1 && plen >= 8)
+                {
+                    CsStream s = BySender(Get32(b, p + 4));
+                    if (s != null) { s.Plis++; Action pl = PictureLoss; if (pl != null && s.Name == "video") pl(); }
+                }
+                else if (pt == 206 && sub == 15 && plen >= 16) Feedback(b, p, end);
+                else if (pt == 204 && sub == 2 && plen >= 8 && Get32(b, p + 4) == 0x43415354) ReceiverLog(b, p, end);
+                i = end;
+            }
+        }
+
+        void Feedback(byte[] b, int p, int end)
+        {
+            CsStream s = BySender(Get32(b, p + 4));
+            if (s == null || Get32(b, p + 8) != 0x43415354) return;
+            if (s.Name == "audio") { var hx = new StringBuilder(); for (int z = p - 4; z < Math.Min(end, p + 60); z++) hx.Append(b[z].ToString("x2")); LastAudioFb = hx.ToString(); }
+            int ck = b[p + 12], loss = b[p + 13], delay = (b[p + 14] << 8) | b[p + 15];
+            s.ReceiverDelay = delay;
+            uint maxSent = s.NextFrame == 0 ? 0 : s.NextFrame - 1;
+            uint ckFull = maxSent - ((maxSent - (uint)ck) & 0xFF);
+            s.Checkpoint = ckFull;
+            int q = p + 16;
+            for (int k = 0; k < loss && q + 4 <= end; k++, q += 4)
+            {
+                int fb = b[q], pid = (b[q + 1] << 8) | b[q + 2], bits = b[q + 3];
+                uint d = (uint)((fb - (int)(ckFull & 0xFF)) & 0xFF);
+                if (d == 0) d = 256;
+                uint fid = ckFull + d;
+                s.Nacks++;
+                Retransmit(s, fid, pid);
+                if (pid != 0xFFFF) for (int bit = 0; bit < 8; bit++) if ((bits & (1 << bit)) != 0) Retransmit(s, fid, pid + 1 + bit);
+            }
+        }
+
+        void Retransmit(CsStream s, uint fid, int pid)
+        {
+            byte[][] pk;
+            lock (s.Lock) { if (!s.Sent.TryGetValue(fid, out pk)) return; }
+            if (pid == 0xFFFF) { foreach (byte[] x in pk) { Raw(x); s.Retransmits++; } }
+            else if (pid < pk.Length) { Raw(pk[pid]); s.Retransmits++; }
+        }
+
+        // the receiver's event log: per frame, how late the frame played against its ideal time (audio type 2, video 6, unified 12)
+        void ReceiverLog(byte[] b, int p, int end)
+        {
+            CsStream s = ByRecv(Get32(b, p));
+            if (s == null) return;
+            int q = p + 8;
+            while (q + 8 <= end)
+            {
+                uint data = Get32(b, q + 4);
+                int events = 1 + (int)(data >> 24);
+                q += 8;
+                for (int e = 0; e < events && q + 4 <= end; e++, q += 4)
+                {
+                    int dv = (short)((b[q] << 8) | b[q + 1]);
+                    int type = ((b[q + 2] << 8) | b[q + 3]) >> 12;
+                    if (type == 2 || type == 6 || type == 12)
+                    {
+                        s.PlayN++; s.PlaySum += dv; if (dv > s.PlayMax) s.PlayMax = dv; if (dv < s.PlayMin) s.PlayMin = dv;
+                        lock (s.PlayLog) { s.PlayLog.Add(dv); if (s.PlayLog.Count > 2000) s.PlayLog.RemoveAt(0); }
+                    }
+                }
+            }
+        }
+
+        public string Stats()
+        {
+            var sb = new StringBuilder();
+            lock (RtcpSeen) foreach (var kv in RtcpSeen) sb.Append("rtcp " + kv.Key + "=" + kv.Value + "(first +" + (RtcpFirst[kv.Key] - OpenedAt).ToString("0.00") + ") ");
+            foreach (CsStream s in Streams)
+                sb.Append(s.Name + ": first@" + s.FirstSent.ToString("0.00") + "/cap" + s.FirstCap.ToString("0.000") + " frames " + s.Frames + " packets " + s.Packets + " nacks " + s.Nacks + " resent " + s.Retransmits + " plis " + s.Plis
+                    + " recvDelay " + s.ReceiverDelay + " ckpt " + s.Checkpoint + " playout n=" + s.PlayN + (s.PlayN > 0 ? " mean " + (s.PlaySum / s.PlayN).ToString("0.0") + " min " + s.PlayMin + " max " + s.PlayMax : "") + "; ");
+            return sb.ToString();
+        }
+    }
+
+    // What the widget does with this PC's screen / window / sound: ffmpeg encodes (hardware when there is one), this class stamps
+    // every frame with the SAME clock and hands it to the CsSender.
+    sealed class CsPipeline
+    {
+        public CsSender Out;
+        public CsStream Video, Audio;
+        public int Fps = 30;
+        public double VideoLagSec = 0.060, AudioLagSec = 0.035;    // how old a frame is when ffmpeg hands it over (see Stamp): the capture time = arrival - this
+        public Action<string> Trace;
+        public DateTime Spawned = DateTime.UtcNow;
+        public volatile bool Ready;           // the receiver answered: frames may go out
+        public bool NeedKey = true, AudioMode;
+        public long VideoIn, AudioIn, Dropped;
+        public readonly List<string> AudioDbg = new List<string>();
+        public double VideoLagSeen, AudioLagSeen;
+        public Process VideoProc, AudioProc;
+        readonly List<string> err = new List<string>();
+        Socket asock;
+        Thread vthread, athread, vErr, aErr;
+        volatile bool stop;
+        public string LastError { get { lock (err) return string.Join(" | ", err.Skip(Math.Max(0, err.Count - 3)).ToArray()); } }
+        public bool VideoAlive { get { return VideoProc != null && !VideoProc.HasExited; } }
+
+        // Frames come out of ffmpeg at an exact rate (30 fps; 20 ms Opus packets) but reach us in bursts, so arrival times jitter by tens of
+        // ms. The capture time of a frame is therefore NOT its arrival: it is `anchor + media time`, where the anchor is the smallest
+        // (arrival - lag - media time) seen so far (the least-delayed frame shows the true pipeline delay), allowed to creep up slowly
+        // so a clock that runs slightly differently is followed. Stamps come out evenly spaced, and both streams read the same clock.
+        sealed class Clock
+        {
+            double anchor; bool have;
+            public double Map(double media, double arrival, double lag)
+            {
+                double cand = arrival - lag - media;
+                if (!have) { anchor = cand; have = true; }
+                else anchor = Math.Min(anchor + 0.00005, cand);
+                return anchor + media;
+            }
+        }
+        readonly Clock vClock = new Clock(), aClock = new Clock();
+        long vFrames;
+        uint aRtp0; bool aHave;
+
+        void Log(Process p, bool video)
+        {
+            var t = new Thread(delegate ()
+            {
+                try { string line; while ((line = p.StandardError.ReadLine()) != null) if (line.Trim().Length > 0) lock (err) { err.Add((video ? "v: " : "a: ") + line.Trim()); if (err.Count > 40) err.RemoveAt(0); } }
+                catch { }
+            });
+            t.IsBackground = true; t.Start();
+        }
+
+        static Process Spawn(string ff, List<string> args, bool stdin)
+        {
+            var psi = new ProcessStartInfo(ff, string.Join(" ", args.Select(a => CastFfmpeg.Quote(a)).ToArray()));
+            psi.UseShellExecute = false; psi.CreateNoWindow = true;
+            psi.RedirectStandardOutput = true; psi.RedirectStandardError = true; psi.RedirectStandardInput = stdin;
+            Process p = Process.Start(psi);
+            CastJob.Assign(p);
+            return p;
+        }
+
+        public void StartVideo(string ff, List<string> args)
+        {
+            Spawned = DateTime.UtcNow;
+            Process p = Spawn(ff, args, false);
+            VideoProc = p;
+            Log(p, true);
+            var ann = new CsAnnexB();
+            ann.OnFrame = delegate (byte[] f, int n, bool key) { OnVideo(f, n, key); };
+            vthread = new Thread(delegate ()
+            {
+                var b = new byte[65536];
+                try { Stream o = p.StandardOutput.BaseStream; int n; while ((n = o.Read(b, 0, b.Length)) > 0) ann.Feed(b, n); } catch { }
+            });
+            vthread.IsBackground = true; vthread.Name = "cs-video"; vthread.Start();
+        }
+
+        void OnVideo(byte[] f, int n, bool key)
+        {
+            double arrival = Out.Now;
+            VideoIn++;
+            if (VideoIn == 1 && Trace != null) Trace("first picture from ffmpeg after " + (long)((DateTime.UtcNow - Spawned).TotalMilliseconds) + " ms, key=" + key + ", " + n + " bytes");
+            double ts = vClock.Map(vFrames++ / (double)Fps, arrival, VideoLagSec);
+            VideoLagSeen = arrival - ts;
+            if (!Ready) { NeedKey = true; return; }
+            if (NeedKey) { if (!key) { Dropped++; return; } NeedKey = false; }
+            if (Trace != null && Video.Frames < 3)
+            {
+                var sb = new StringBuilder();
+                for (int i = 0; i + 3 < n; i++) if (f[i] == 0 && f[i + 1] == 0 && f[i + 2] == 1) { sb.Append((f[i + 3] & 0x1F) + " "); i += 3; }
+                Trace("video frame " + Video.Frames + " key=" + key + " bytes=" + n + " NALs: " + sb + " head=" + CsCrypto.Hex(f.Take(40).ToArray()));
+            }
+            Out.SendFrame(Video, f, n, key, ts);
+        }
+
+        // audio: PCM goes to ffmpeg's stdin (or a lavfi test source is used), Opus packets come back as RTP on a loopback port
+        public void StartAudio(string ff, Func<int, List<string>> args, Func<Stream, bool> feed)
+        {
+            asock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            asock.Bind(new IPEndPoint(IPAddress.Loopback, 0));
+            asock.ReceiveBufferSize = 1 << 20;
+            int port = ((IPEndPoint)asock.LocalEndPoint).Port;
+            List<string> a = args(port);
+            Process p = Spawn(ff, a, feed != null);
+            AudioProc = p;
+            Log(p, false);
+            if (feed != null) feed(p.StandardInput.BaseStream);
+            athread = new Thread(delegate ()
+            {
+                var b = new byte[4096];
+                while (!stop)
+                {
+                    try
+                    {
+                        int n = asock.Receive(b);
+                        if (n < 13 || (b[0] >> 6) != 2) continue;
+                        double arrival = Out.Now;
+                        uint rts = (uint)((b[4] << 24) | (b[5] << 16) | (b[6] << 8) | b[7]);
+                        if (!aHave) { aRtp0 = rts; aHave = true; }
+                        AudioIn++;
+                        double ts = aClock.Map((uint)(rts - aRtp0) / 48000.0, arrival, AudioLagSec);
+                        AudioLagSeen = arrival - ts;
+                        lock (AudioDbg) if (AudioDbg.Count < 4000) AudioDbg.Add(string.Format("#{0} arr {1:0.000} ts {2:0.000} len {3} ready {4}", AudioIn, arrival, ts, n, Ready));
+                        if (!Ready || (!Video.Started && !AudioMode)) continue;   // both streams start together: the receiver stalls audio that runs ahead of the first picture
+                        int hdr = 12 + (b[0] & 0x0F) * 4;
+                        if ((b[0] & 0x10) != 0 && hdr + 4 <= n) hdr += 4 + 4 * ((b[hdr + 2] << 8) | b[hdr + 3]);
+                        if (n <= hdr) continue;
+                        var pl = new byte[n - hdr];
+                        System.Buffer.BlockCopy(b, hdr, pl, 0, pl.Length);
+                        Out.SendFrame(Audio, pl, pl.Length, true, ts);
+                    }
+                    catch { if (stop) return; Thread.Sleep(2); }
+                }
+            });
+            athread.IsBackground = true; athread.Name = "cs-audio"; athread.Start();
+        }
+
+        public void Stop()
+        {
+            stop = true;
+            try { if (asock != null) asock.Close(); } catch { }
+            foreach (Process p in new[] { VideoProc, AudioProc })
+            {
+                if (p == null) continue;
+                try { if (!p.HasExited) p.Kill(); } catch { }
+                try { p.WaitForExit(1500); } catch { }
+            }
+        }
+    }
+
+
+    // ---------------------------------------------------------------- the encoders the mirroring engine can use, probed once
+    //
+    // "qsv-hw": the whole picture path on the GPU (desktop duplication -> Intel Quick Sync, no pixels cross to the CPU);
+    // "nvenc" / "amf" / "qsv-sw": a hardware encoder fed from system memory; "x264": software, always there in the usual builds.
+    static class CastMirrorEnc
+    {
+        static string cached;
+        static string cachedFor;
+
+        public static string Pick(string ff)
+        {
+            lock (typeof(CastMirrorEnc))
+            {
+                if (cached != null && cachedFor == ff) return cached;
+                string file = Path.Combine(Settings.Dir, "cast-encoder.txt");
+                try
+                {
+                    if (File.Exists(file) && (DateTime.Now - File.GetLastWriteTime(file)).TotalDays < 14)
+                    {
+                        string[] l = File.ReadAllLines(file);
+                        if (l.Length >= 2 && l[1] == ff) { cached = l[0]; cachedFor = ff; return cached; }
+                    }
+                }
+                catch { }
+                string list = "";
+                try { list = CastFfmpeg.RunCapture(ff, "-hide_banner -encoders", 15000); } catch { }
+                string pick = "x264";
+                foreach (string k in new[] { "nvenc", "qsv-hw", "amf", "qsv-sw" })
+                {
+                    string enc = k == "nvenc" ? "h264_nvenc" : k == "amf" ? "h264_amf" : "h264_qsv";
+                    if (list.IndexOf(" " + enc + " ", StringComparison.Ordinal) < 0) continue;
+                    if (Probe(ff, k)) { pick = k; break; }
+                }
+                cached = pick; cachedFor = ff;
+                try { File.WriteAllLines(file, new[] { pick, ff }); } catch { }
+                return pick;
+            }
+        }
+
+        // a real second of the screen through the chosen chain into a null sink: it must come out as frames
+        static bool Probe(string ff, string kind)
+        {
+            try
+            {
+                int w, h;
+                var t = new CastTarget(); t.ScreenW = 1920; t.ScreenH = 1080;   // a 16:9 screen: the chain without padding, the one that must work on the GPU
+                List<string> a = CastFfmpeg.BuildMirrorVideo(t, kind, null, 30, 4000, 30, out w, out h);
+                int i = a.IndexOf("-bsf:v");
+                a.RemoveRange(i, a.Count - i);
+                a.InsertRange(0, new[] { "-t", "1.5", "-stats" });
+                int li = a.IndexOf("-loglevel"); a[li + 1] = "info";
+                a.AddRange(new[] { "-f", "null", "-" });
+                string o = CastFfmpeg.RunCapture(ff, string.Join(" ", a.Select(x => CastFfmpeg.Quote(x)).ToArray()), 12000);
+                var all = Regex.Matches(o, @"frame=\s*(\d+)");
+                return all.Count > 0 && int.Parse(all[all.Count - 1].Groups[1].Value) >= 10 && o.IndexOf("Error initializing", StringComparison.OrdinalIgnoreCase) < 0;
+            }
+            catch { return false; }
+        }
+    }
+
     // ---------------------------------------------------------------- one cast
 
     sealed class CastSession
@@ -5820,6 +6491,8 @@ namespace BatteryFloat
         public string State = "idle", Message = "", Variant = "", Url = "";
         public bool WantAudio = true, AudioIncluded;
         public string Ffmpeg, TestVideo, TestAudio;       // the tests swap the capture for lavfi sources
+        public bool ForceLoopback, AudioOnly, AudioApp;
+        public bool MirrorKindForced;                     // a test with lavfi sources that still wants the mirroring engine
         public StreamHub Hub;
         public CastHttp Http;
         public Process Proc;
@@ -5832,6 +6505,18 @@ namespace BatteryFloat
         public string ChromeExe, ChromeSource, ChromeProfile, EngineUsed = "", Note = "";   // the tests / --cast-test can pin Chrome and the window it picks
         public int ChromeWaitMs = 10000;                  // how long one Chrome start may take to list the TV
         ChromeMirror chrome;
+        public const string MirrorAppId = "0F5096E8";     // Chrome Mirroring: the receiver app Chrome's Cast to the screen uses
+        public const string NsWebrtc = "urn:x-cast:com.google.cast.webrtc";
+        string launchApp = AppId;
+        public int TargetDelayMs = 200;                   // the receiver plays every frame this long after it was captured: the delay, and the buffer that keeps it steady
+        public int MirrorKbps = 8000, MirrorFps = 30, MirrorGop = 30;
+        public string MirrorEncoder, MirrorKind = "";     // the tests pin an encoder kind; MirrorKind is the one used
+        public CsPipeline Pipe;
+        public CsSender Snd;
+        public long FirstFrameMs;                         // from Start() to the first frame sent to the TV
+        public string MirrorTestAudio;                    // --cast-test: a lavfi tone instead of the PC's sound
+        readonly ManualResetEvent answered = new ManualResetEvent(false);
+        string answerJson;
 
         LoopbackAudio audio;
         CastLink link;
@@ -5860,8 +6545,11 @@ namespace BatteryFloat
             if (cb != null) try { cb(this, state, message); } catch { }
         }
 
+        DateTime startedAt = DateTime.UtcNow;
+
         public CastSession Start()
         {
+            startedAt = DateTime.UtcNow;
             thread = new Thread(Run);
             thread.IsBackground = true;
             thread.Name = "cast-session";
@@ -5879,7 +6567,15 @@ namespace BatteryFloat
                 Set("connecting", "Connecting to " + Tv.Name + "...");
                 if (Demo) { DemoRun(); return; }
                 if (Target.File != null) { RunFile(); return; }
-                if (TestVideo == null && Engine != "stream" && RunChrome()) return;
+                if (TestVideo == null || MirrorKindForced)
+                {
+                    if (Engine == "chrome") { if (RunChrome()) return; }
+                    else if (Engine != "stream")
+                    {
+                        if (RunMirror()) return;
+                        if (CastFfmpeg.Find() == null && Engine == "auto" && RunChrome()) return;
+                    }
+                }
                 EngineUsed = "stream";
                 string ff = Ffmpeg ?? CastFfmpeg.Find();
                 if (ff == null) throw new CastError("Cast needs ffmpeg: winget install Gyan.FFmpeg");
@@ -5988,6 +6684,136 @@ namespace BatteryFloat
                 Set("connecting", "Connecting to " + Tv.Name + "...");
                 return false;
             }
+        }
+
+        // ---- Cast Streaming: the protocol Chrome's mirroring speaks, sent by this widget itself (no Chrome). false = this TV / PC
+        // cannot do it, the caller carries on with the next engine
+        bool RunMirror()
+        {
+            string ff = Ffmpeg ?? CastFfmpeg.Find();
+            if (ff == null) { Note = "ffmpeg is not installed"; return false; }
+            bool test = TestVideo != null;
+            Pipe = null; Snd = null;
+            try
+            {
+                string kind = MirrorEncoder ?? (test ? "x264" : CastMirrorEnc.Pick(ff));
+                MirrorKind = kind;
+                launchApp = AudioOnly && AudioApp ? "85CDB22F" : MirrorAppId;
+                link = new CastLink();
+                link.OnMessage = HandleMsg;
+                link.OnClosed = LinkClosed;
+                Action<string> T = delegate (string what) { if (Trace != null) Trace("T+" + (long)(DateTime.UtcNow - startedAt).TotalMilliseconds + " ms " + what); };
+                link.Connect(Tv.Host, Port > 0 ? Port : Tv.Port, 8000);
+                T("link up");
+                Check();
+                link.Send("receiver-0", CastLink.NsConn, "{\"type\":\"CONNECT\"}");
+                link.Send("receiver-0", CastLink.NsRecv, "{\"type\":\"LAUNCH\",\"appId\":\"" + launchApp + "\",\"requestId\":" + link.NextId() + "}");
+                // while the TV starts its app (about a second) the capture starts too: ffmpeg needs half a second of its own
+                int W, H;
+                List<string> vargs = CastFfmpeg.BuildMirrorVideo(Target, kind, TestVideo, MirrorFps, MirrorKbps, MirrorGop, out W, out H);
+                LoopbackAudio la = null;
+                if ((!test || ForceLoopback) && WantAudio && MirrorTestAudio == null) { la = new LoopbackAudio(); if (!la.Probe()) la = null; }
+                bool withAudio = la != null || MirrorTestAudio != null;
+                var snd = new CsSender(); Snd = snd;
+                snd.Trace = Trace;
+                var pipe = new CsPipeline(); Pipe = pipe;
+                pipe.Out = snd; pipe.Trace = Trace; pipe.Fps = MirrorFps; pipe.AudioMode = AudioOnly;
+                CsStream audioS = withAudio ? CsSender.NewStream("audio", 0, true, 127, 48000) : null;
+                CsStream videoS = CsSender.NewStream("video", withAudio ? 1 : 0, false, 96, 90000);
+                pipe.Video = videoS; pipe.Audio = audioS;
+                snd.Streams = AudioOnly ? new[] { audioS } : withAudio ? new[] { audioS, videoS } : new[] { videoS };
+                if (!AudioOnly) pipe.StartVideo(ff, vargs);
+                if (withAudio)
+                {
+                    LoopbackAudio laf = la;
+                    pipe.StartAudio(ff, delegate (int port) { return CastFfmpeg.BuildMirrorAudio(laf != null ? laf.Rate : 48000, laf != null ? laf.Channels : 2, laf == null || laf.Float, MirrorTestAudio, port); },
+                        la == null ? null : (Func<Stream, bool>)delegate (Stream st) { audio = laf; AudioIncluded = laf.Start(st); return AudioIncluded; });
+                    if (la == null) AudioIncluded = true;
+                }
+                Check();
+                T("ffmpeg started");
+                if (!WaitFor(launched, 25000)) throw new CastFallback(failText ?? "The TV didn't start its mirroring app.");
+                T("app launched");
+                Check();
+                link.Send(transportId, CastLink.NsConn, "{\"type\":\"CONNECT\"}");
+                played = true;
+                string offer = OfferJson(audioS, videoS, W, H);
+                if (Trace != null) Trace("SENT " + offer);
+                link.Send(transportId, NsWebrtc, offer);
+                var aw = Stopwatch.StartNew();
+                while (!answered.WaitOne(100)) { Check(); if (failText != null) throw new CastFallback(failText); if (aw.ElapsedMilliseconds > 8000) throw new CastFallback("The TV did not answer the mirroring offer."); }
+                T("answered");
+                Dictionary<string, object> ad = J(answerJson);
+                if (S(ad, "result") != "ok") throw new CastFallback("The TV refused the mirroring offer: " + answerJson);
+                var ans = ad["answer"] as Dictionary<string, object>;
+                int udp = int.Parse(S(ans, "udpPort"));
+                var idx = ((System.Collections.IEnumerable)ans["sendIndexes"]).Cast<object>().Select(x => int.Parse(x.ToString())).ToList();
+                var ssrcs = ((System.Collections.IEnumerable)ans["ssrcs"]).Cast<object>().Select(x => uint.Parse(x.ToString())).ToList();
+                for (int i = 0; i < idx.Count && i < ssrcs.Count; i++)
+                    foreach (CsStream st in snd.Streams) if (st.Index == idx[i]) st.RecvSsrc = ssrcs[i];
+                snd.Open(Tv.Host, udp);
+                snd.PictureLoss = delegate { pipe.NeedKey = true; };
+                snd.SendReports();
+                int dly; if (int.TryParse(Environment.GetEnvironmentVariable("BF_DELAY"), out dly) && dly > 0) { for (int q = 0; q < dly; q += 100) { snd.SendReports(); Thread.Sleep(100); } }
+                pipe.Ready = true;
+                var fw = Stopwatch.StartNew();
+                while (!AudioOnly && videoS.Frames == 0)
+                {
+                    Check();
+                    if (!pipe.VideoAlive) throw new CastFallback("The capture stopped: " + pipe.LastError);
+                    if (fw.ElapsedMilliseconds > 8000) throw new CastFallback("The capture produced no picture. " + pipe.LastError);
+                    Thread.Sleep(5);
+                }
+                FirstFrameMs = (long)(DateTime.UtcNow - startedAt).TotalMilliseconds;
+                T("first frame sent");
+                EngineUsed = "mirror";
+                Set("casting", "Casting to " + Tv.Name);
+                var tick = Stopwatch.StartNew();
+                while (!stopping.WaitOne(250))
+                {
+                    if (!AudioOnly && !pipe.VideoAlive) { Fail((Target.Screen ? "Screen capture stopped." : "The captured window closed.") + " " + pipe.LastError); return true; }
+                    if ((DateTime.UtcNow - snd.LastRx).TotalSeconds > 12) { Fail("The TV stopped answering the stream."); return true; }
+                    if (tick.ElapsedMilliseconds >= 5000 && Trace != null) { tick.Restart(); Trace("STATS " + snd.Stats() + "vIn " + pipe.VideoIn + " aIn " + pipe.AudioIn + " drop " + pipe.Dropped + " vLag " + pipe.VideoLagSeen.ToString("0.000") + " aLag " + pipe.AudioLagSeen.ToString("0.000")); }
+                }
+                return true;
+            }
+            catch (CastFallback ex)
+            {
+                Note = ex.Message;
+                try { if (Pipe != null) Pipe.Stop(); } catch { }
+                try { if (Snd != null) Snd.Close(); } catch { }
+                try { if (audio != null) audio.Stop(); } catch { }
+                audio = null; Pipe = null; Snd = null;
+                CastLink l = link;
+                link = null;
+                if (l != null)
+                {
+                    try { if (sessionId != null) l.Send("receiver-0", CastLink.NsRecv, "{\"type\":\"STOP\",\"sessionId\":\"" + Esc(sessionId) + "\",\"requestId\":" + l.NextId() + "}"); } catch { }
+                    Thread.Sleep(100);
+                    try { l.Close(); } catch { }
+                }
+                transportId = null; sessionId = null; failText = null; played = false; appSeen = false; launched.Reset();
+                launchApp = AppId;
+                Set("connecting", "Connecting to " + Tv.Name + "...");
+                return false;
+            }
+        }
+
+        public string OfferJson(CsStream a, CsStream v, int w, int h)
+        {
+            var sb = new StringBuilder();
+            sb.Append("{\"type\":\"OFFER\",\"seqNum\":1,\"offer\":{\"castMode\":\"mirroring\",\"supportedStreams\":[");
+            if (a != null)
+                sb.Append("{\"index\":" + a.Index + ",\"type\":\"audio_source\",\"codecName\":\"opus\",\"rtpProfile\":\"cast\",\"rtpPayloadType\":" + a.PayloadType + ",\"ssrc\":" + a.Ssrc
+                    + ",\"targetDelay\":" + TargetDelayMs + ",\"aesKey\":\"" + CsCrypto.Hex(a.Key) + "\",\"aesIvMask\":\"" + CsCrypto.Hex(a.Mask) + "\",\"receiverRtcpEventLog\":true,"
+                    + "\"timeBase\":\"1/48000\",\"channels\":2,\"bitRate\":128000,\"codecParameter\":\"\"},");
+            if (!AudioOnly) sb.Append("{\"index\":" + v.Index + ",\"type\":\"video_source\",\"codecName\":\"h264\",\"rtpProfile\":\"cast\",\"rtpPayloadType\":" + v.PayloadType + ",\"ssrc\":" + v.Ssrc
+                + ",\"targetDelay\":" + TargetDelayMs + ",\"aesKey\":\"" + CsCrypto.Hex(v.Key) + "\",\"aesIvMask\":\"" + CsCrypto.Hex(v.Mask) + "\",\"receiverRtcpEventLog\":true,"
+                + "\"timeBase\":\"1/90000\",\"channels\":1,\"codecParameter\":\"\",\"maxFrameRate\":\"" + MirrorFps + "/1\",\"maxBitRate\":" + (MirrorKbps * 1000)
+                + ",\"protection\":\"\",\"profile\":\"\",\"level\":\"\",\"errorRecoveryMode\":\"\",\"resolutions\":[{\"width\":" + w + ",\"height\":" + h + "}]}");
+            if (AudioOnly && sb[sb.Length - 1] == ',') sb.Length--;
+            sb.Append("]}}");
+            return sb.ToString();
         }
 
         // ---- a video file: the TV pulls it from this PC and plays it itself (no capture, no encoding, no delay, seekable with its remote).
@@ -6225,7 +7051,7 @@ namespace BatteryFloat
                             foreach (object a in (System.Collections.IEnumerable)apps)
                             {
                                 var ad = a as Dictionary<string, object>;
-                                if (ad != null && S(ad, "appId") == AppId)
+                                if (ad != null && S(ad, "appId") == launchApp)
                                 {
                                     mine = true;
                                     if (transportId == null) { transportId = S(ad, "transportId"); sessionId = S(ad, "sessionId"); launched.Set(); }
@@ -6240,6 +7066,13 @@ namespace BatteryFloat
             else if (m.Ns == CastLink.NsConn)
             {
                 if (type == "CLOSE" && played) End("The TV closed the connection.");
+            }
+            else if (m.Ns == NsWebrtc)
+            {
+                Action<string> tr = Trace;
+                if (tr != null) try { tr("WEBRTC " + (m.Json.Length > 700 ? m.Json.Substring(0, 700) : m.Json)); } catch { }
+                if (type == "ANSWER") { answerJson = m.Json; answered.Set(); }
+                else if (type == "STATUS" && Snd != null) { }
             }
             else if (m.Ns == CastLink.NsMedia)
             {
@@ -6326,6 +7159,8 @@ namespace BatteryFloat
             // has vanished would otherwise hold this up for a socket timeout
             try { if (audio != null) audio.Stop(); } catch { }
             try { if (chrome != null) chrome.Stop(); } catch { }
+            try { if (Pipe != null) Pipe.Stop(); } catch { }
+            try { if (Snd != null) Snd.Close(); } catch { }
             KillProc();
             try { if (Hub != null) Hub.Close(); } catch { }
             try { if (Http != null) Http.Stop(); } catch { }
@@ -6645,19 +7480,22 @@ namespace BatteryFloat
             int rc = 1;
             try
             {
+                Native.SetProcessDPIAware();   // physical pixel sizes for the screen, as the widget itself runs
                 string name = args[2].ToLowerInvariant();
                 int secs = Math.Max(3, Math.Min(60, int.Parse(args[3])));
-                bool live = args[4] == "live", clock = args[4] == "clock";
+                bool mirror = args[4] == "mirror" || args[4] == "mirror-loop" || args[4] == "mirror-audio" || args[4] == "mirror-audio0", mscreen = args[4] == "mirror-screen" || args[4] == "mirror-screen-sine";
+                if (mirror || mscreen) CastSession.Engine = "mirror";
+                bool live = args[4] == "live" || mirror, clock = args[4] == "clock";
                 string file = live ? null : (args.Length > 5 ? args[5] : null);
                 if (clock) file = null;
-                if (!live && !clock && (file == null || !File.Exists(file))) { L("no such file"); return 2; }
-                if (name.Contains("speaker")) { L("refusing a speaker"); return 2; }
+                if (!live && !clock && !mscreen && (file == null || !File.Exists(file))) { L("no such file"); File.WriteAllText(args[1], log.ToString(), new UTF8Encoding(true)); return 2; }
+                if (name.Contains("speaker")) { L("refusing a speaker"); File.WriteAllText(args[1], log.ToString(), new UTF8Encoding(true)); return 2; }
                 var sc = new CastScanner();
                 sc.Start(8000);
                 var sw = Stopwatch.StartNew();
                 while (sc.Scanning && sw.ElapsedMilliseconds < 12000) Thread.Sleep(100);
                 CastTv tv = sc.Shown().FirstOrDefault(x => x.Name.ToLowerInvariant().Contains(name));
-                if (tv == null) { L("TV not found among: " + string.Join(", ", sc.Shown().Select(x => x.Name).ToArray())); return 2; }
+                if (tv == null) { L("TV not found among: " + string.Join(", ", sc.Shown().Select(x => x.Name).ToArray())); File.WriteAllText(args[1], log.ToString(), new UTF8Encoding(true)); return 2; }
                 L("TV " + tv.Name + " " + tv.Model + " " + tv.Host);
                 Process clockProc = null;
                 CastTarget tgt;
@@ -6666,17 +7504,23 @@ namespace BatteryFloat
                     // a throwaway Chrome window showing a clock page (title "cast clock test"): the only thing this test ever casts
                     string chromeExe = ChromeMirror.Find();
                     string page = args.Length > 5 ? args[5] : "";
-                    if (chromeExe == null || !File.Exists(page)) { L("need Chrome and the clock page"); return 2; }
+                    if (chromeExe == null || !File.Exists(page)) { L("need Chrome and the clock page"); File.WriteAllText(args[1], log.ToString(), new UTF8Encoding(true)); return 2; }
                     string prof2 = Path.Combine(Path.GetTempPath(), "bf-clock-" + Guid.NewGuid().ToString("N").Substring(0, 6));
                     clockProc = Process.Start(new ProcessStartInfo(chromeExe, "--user-data-dir=\"" + prof2 + "\" --no-first-run --no-default-browser-check --window-size=1280,720 \"file:///" + page.Replace('\\', '/') + "\"") { UseShellExecute = false });
                     Thread.Sleep(3500);
                     tgt = new CastTarget(); tgt.Screen = false; tgt.Title = "cast clock test"; tgt.App = "Chrome";
                 }
-                else tgt = live ? CastWin.ForScreen() : CastTarget.ForFile(file);
+                else tgt = live || mscreen ? CastWin.ForScreen() : CastTarget.ForFile(file);
                 CastSession s = new CastSession(tv, tgt), s2 = null;
                 s2 = s;
                 if (clock) s.ChromeSource = "cast clock test";
-                if (live) s.TestVideo = "testsrc=size=1280x720:rate=30";
+                if (live) s.TestVideo = mirror ? "testsrc2=size=1280x720:rate=30" : "testsrc=size=1280x720:rate=30";
+                if (args[4] == "mirror-loop") s.ForceLoopback = true;
+                if (args[4] == "mirror-audio") { s.AudioOnly = true; s.AudioApp = true; }
+                if (args[4] == "mirror-audio0") s.AudioOnly = true;
+                if (args[4] == "mirror-screen-sine") s.MirrorTestAudio = "sine=frequency=440:sample_rate=48000";
+                if (mirror) { s.MirrorKindForced = true; if (!s.ForceLoopback) s.MirrorTestAudio = "sine=frequency=440:sample_rate=48000"; if (args.Length > 5) s.TargetDelayMs = int.Parse(args[5]); }
+                if (mscreen && args.Length > 5) s.TargetDelayMs = int.Parse(args[5]);
                 s.OnState = delegate (CastSession x, string st, string m) { L("STATE " + st + "  " + m); };
                 s.Trace = delegate (string j)
                 {
@@ -6689,7 +7533,7 @@ namespace BatteryFloat
                 s.Start();
                 var t0 = Stopwatch.StartNew();
                 while (s.State != "casting" && s.State != "error" && s.State != "stopped" && t0.ElapsedMilliseconds < 40000) Thread.Sleep(100);
-                L("reached " + s.State + " after " + t0.ElapsedMilliseconds + " ms  engine=" + s.EngineUsed + " mode=" + s.FileMode + " why=" + s.FileWhy + " variant=" + s.Variant + " note=" + s.Note + " msg=" + s.Message);
+                L("reached " + s.State + " after " + t0.ElapsedMilliseconds + " ms  firstFrame=" + s.FirstFrameMs + " ms  kind=" + s.MirrorKind + "  engine=" + s.EngineUsed + " mode=" + s.FileMode + " why=" + s.FileWhy + " variant=" + s.Variant + " note=" + s.Note + " msg=" + s.Message);
                 if (s.State == "casting")
                 {
                     L("TV is running: [" + CastPeek.Apps(tv) + "]");
@@ -6698,9 +7542,14 @@ namespace BatteryFloat
                     {
                         Thread.Sleep(2000);
                         L("tick  state=" + s.State + (s.Hub != null ? "  hubFragments=" + s.Hub.Fragments : "") + (s.Http != null ? "  gets=" + s.Http.Gets : ""));
+                        if (s.Snd != null) L("mirror " + s.Snd.Stats() + " rxRtcp=" + s.Snd.RxPackets);
                     }
                     rc = 0;
                 }
+                if (s.Snd != null) lock (s.Snd.RtcpSeen) foreach (var kv in s.Snd.RtcpSample) L("RTCP " + kv.Key + " " + kv.Value);
+                if (s.Pipe != null) L("ffmpeg stderr: " + s.Pipe.LastError);
+                if (s.Snd != null) L("last audio feedback " + s.Snd.LastAudioFb);
+                if (s.Snd != null) lock (s.Snd.FrameDbg) for (int di = 120; di < Math.Min(140, s.Snd.FrameDbg.Count); di++) L("FR " + s.Snd.FrameDbg[di]);
                 if (s.Http != null) lock (s.Http.Log) foreach (string h in s.Http.Log.Take(25)) L("HTTP " + h);
                 s.Stop(true);
                 L("stopped: state=" + s.State + " " + s.Message);
@@ -6804,6 +7653,15 @@ namespace BatteryFloat
             if (args.Length >= 2 && args[0] == "--demo") return Island.Demo(args[1]);
             if (args.Length >= 2 && args[0] == "--discover") return CastScanner.Discover(args[1]);
             if (args.Length >= 5 && args[0] == "--cast-test") return CastTest.Run(args);
+            if (args.Length >= 3 && args[0] == "--cast-peek")
+            {
+                var sc = new CastScanner(); sc.Start(6000);
+                var w = Stopwatch.StartNew();
+                while (sc.Scanning && w.ElapsedMilliseconds < 9000) Thread.Sleep(100);
+                CastTv tv = sc.Shown().FirstOrDefault(x => x.Name.ToLowerInvariant().Contains(args[2].ToLowerInvariant()));
+                File.WriteAllText(args[1], tv == null ? "TV not found among: " + string.Join(", ", sc.Shown().Select(x => x.Name).ToArray()) : tv.Name + " " + tv.Host + " running: [" + CastPeek.Apps(tv) + "]");
+                return 0;
+            }
             if (args.Length >= 2 && args[0] == "--cast-demo") return Island.CastDemo(args[1]);
             if (args.Length >= 2 && args[0] == "--check-login") { File.WriteAllText(args[1], Accounts.Check()); return 0; }
             if (args.Length >= 1 && (args[0] == "--switch" || args[0] == "--accounts" || args[0] == "--guard" || args[0] == "--test-guard"))
