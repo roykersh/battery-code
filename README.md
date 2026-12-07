@@ -97,6 +97,11 @@ cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
   - `settings.ini`: `cast_engine=auto` (default: built-in Cast Streaming, then the ffmpeg stream; Chrome only when ffmpeg is
     missing), `mirror` (same as auto, never Chrome), `chrome` (Chrome's own Cast through DevTools, as below), `stream` (only the
     ffmpeg stream).
+  - **Known issue (unresolved on the real TV, 2026-12-07):** with picture and sound together the TV shows the picture but plays no sound; its audio
+    checkpoint freezes after about 130 frames while video acks keep coming (audio alone is fine). Debug switches, all environment variables:
+    `BF_CL` (0-3, how closely the offer imitates Chrome's, default 3), `BF_RTPBASE` (default 0 = both RTP clocks start at 0; `rand`, `shared`),
+    `BF_PDEXT=1` (Chrome's adaptive-latency header extension), `BF_FBDBG=1` (feedback timeline), `BF_TONE` (test tone Hz), `toolsv_variants.cmd`.
+    Until it is fixed, `cast_engine=stream` or `chrome` are the engines that carry sound.
   - `batteryfloat.exe --cast-peek <file> <TV name part>` writes what app the TV runs (no cast is started).
 - **Full screen / This app through Chrome** (`cast_engine=chrome`, older and slower to start). The widget starts a separate Chrome of its own (profile in
   `%LOCALAPPDATA%\BatteryFloat\cast-chrome`, none of your tabs, a minimized window that is hidden once casting starts) and presses
