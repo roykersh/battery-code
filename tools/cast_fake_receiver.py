@@ -99,6 +99,8 @@ class Conn:
         self.alive = True
         self.mirror = False
         self.mirror_rx = None
+        self.vol = {"level": 1, "muted": False}
+        self.mstate, self.mpos, self.mt, self.mmedia = "IDLE", 0.0, time.time(), {}
 
     def send(self, src, dst, ns, payload):
         with self.lock:
@@ -114,7 +116,7 @@ class Conn:
         else:
             apps = [{"appId": APP_ID, "displayName": "Default Media Receiver", "sessionId": "sess-1",
                      "transportId": "web-1", "namespaces": [{"name": "urn:x-cast:com.google.cast.media"}]}] if self.app else []
-        return {"type": "RECEIVER_STATUS", "requestId": 0, "status": {"applications": apps, "volume": {"level": 1, "muted": False}}}
+        return {"type": "RECEIVER_STATUS", "requestId": 0, "status": {"applications": apps, "volume": dict(self.vol)}}
 
     def read_exact(self, n):
         buf = b""
@@ -174,11 +176,27 @@ class Conn:
                 self.app = True
                 st = self.status(); st["requestId"] = rid
                 self.send("receiver-0", src, ns, st)
+            elif typ == "SET_VOLUME":
+                v = p.get("volume", {})
+                if "level" in v: self.vol["level"] = v["level"]
+                if "muted" in v: self.vol["muted"] = v["muted"]
+                say("VOLUME", self.vol["level"], self.vol["muted"])
+                st = self.status(); st["requestId"] = rid
+                self.send("receiver-0", src, ns, st)
             elif typ == "STOP":
                 say("STOP", p.get("sessionId"))
                 self.app = False
                 st = self.status(); st["requestId"] = rid
                 self.send("receiver-0", src, ns, st)
+            return
+        if ns.endswith("media") and typ in ("GET_STATUS", "PLAY", "PAUSE", "SEEK"):
+            pos = self.position()
+            if typ == "PAUSE": self.mstate = "PAUSED"; self.mpos = pos
+            elif typ == "PLAY": self.mstate = "PLAYING"; self.mpos = pos
+            elif typ == "SEEK": self.mpos = float(p.get("currentTime", 0)); self.mstate = p.get("resumeState") == "PLAYBACK_PAUSE" and "PAUSED" or self.mstate
+            self.mt = time.time()
+            if typ != "GET_STATUS": say("CTRL", typ, round(self.mpos, 2), self.mstate, "id=" + str(p.get("mediaSessionId")))
+            self.send(dst, src, ns, self.media_status(rid))
             return
         if ns == NS_WEBRTC and typ == "OFFER":
             self.on_offer(src, dst, p)
@@ -190,10 +208,11 @@ class Conn:
                 say("LOAD", media.get("contentId"), media.get("streamType"), media.get("contentType"), "REJECTED")
                 self.send(dst, src, ns, {"type": "LOAD_FAILED", "requestId": rid, "detailedErrorCode": 104})
                 return
+            self.mmedia = dict(media); self.mmedia["duration"] = self.args.duration
+            self.mstate, self.mpos, self.mt = "PLAYING", 0.0, time.time()
             say("LOAD", media.get("contentId"), media.get("streamType"), media.get("contentType"), "session=" + str(p.get("sessionId")),
                 "dst=" + dst, "autoplay=" + str(p.get("autoplay")))
-            self.send(dst, src, ns, {"type": "MEDIA_STATUS", "requestId": rid, "status": [
-                {"mediaSessionId": 1, "playerState": "PLAYING", "currentTime": 0, "media": media}]})
+            self.send(dst, src, ns, self.media_status(rid))
             if buffered:
                 threading.Thread(target=self.fetch_file, args=(media.get("contentId"),), daemon=True).start()
                 if self.args.finish_after:
@@ -205,6 +224,14 @@ class Conn:
             if self.args.close_after:
                 threading.Timer(self.args.close_after, self.drop).start()
 
+
+    def position(self):
+        return self.mpos + (time.time() - self.mt if self.mstate == "PLAYING" else 0)
+
+    def media_status(self, rid):
+        return {"type": "MEDIA_STATUS", "requestId": rid, "status": [
+            {"mediaSessionId": 1, "playerState": self.mstate, "currentTime": round(self.position(), 3), "media": self.mmedia,
+             "volume": dict(self.vol), "supportedMediaCommands": 15}]}
 
     def on_offer(self, src, dst, p):
         offer = p.get("offer", {})
@@ -459,6 +486,7 @@ def main():
     ap.add_argument("--max-conns", type=int, default=1)
     ap.add_argument("--reject-buffered", action="store_true", help="answer a BUFFERED LOAD (a file) with LOAD_FAILED")
     ap.add_argument("--finish-after", type=float, default=0, help="seconds after a BUFFERED LOAD to report IDLE/FINISHED")
+    ap.add_argument("--duration", type=float, default=120.0, help="the duration the fake TV reports for a LOADed file (seconds)")
     ap.add_argument("--no-fetch", action="store_true", help="answer PLAYING but never pull the stream (a firewall in the way)")
     ap.add_argument("--mirror", action="store_true", help="accept Chrome Mirroring (0F5096E8): OFFER / ANSWER and the UDP stream")
     ap.add_argument("--drop-packet", type=int, default=0, help="drop the Nth video packet once")

@@ -88,8 +88,21 @@ cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
     streams, so the pipeline's own jitter does not move the stamps), and the TV plays each frame at its stamp + 250 ms. The
     constant ffmpeg delays (video 60 ms, sound 35 ms) are estimates, not measured on the TV: **no receiver gives a playout
     log, so the A/V offset on the real TV is not measured by an instrument**, only checked by eye.
-  - *Sound* is what the PC plays after the volume (WASAPI loopback), so muting the PC also silences the TV cast. The PC keeps
-    playing its own sound as well (an echo if the TV is in the same room): use headphones on the PC.
+  - *Sound* is taken with WASAPI per-process loopback (Windows 10 2004+): a **Full screen** cast carries everything the PC plays except
+    Battery Code's own sound, a **This app** cast only that app's sound (its process tree). That capture keeps delivering while the PC's
+    speakers are muted, so **the PC goes silent during a screen / window cast**: its default output is muted when the cast reaches
+    "casting" and put back when it ends. Restore guarantees: a note file (`%LOCALAPPDATA%\BatteryFloat\cast-mute.txt`, the device and
+    whether it was already muted) is written before muting; the mute is lifted in the cast's teardown (Stop, TV left, capture died,
+    error), when the widget exits, on a crash or kill of the process (ProcessExit / UnhandledException), and by the next start of the
+    widget or of `--cast-test`, which restores a note left by a process that died. A PC that was already muted is left alone. File
+    casts and idle never touch the mute. If per-process loopback is unavailable the whole device loopback is used and the PC is
+    **not** muted (it cannot be, that capture goes silent with it). `cast_mute_pc=off` in `settings.ini` keeps the PC's sound on.
+  - *Sound delay trim:* `cast_audio_offset_ms` (default 0, -1000..1000, milliseconds added to the audio stamps; negative = sound earlier)
+    for a lip-sync that is off by a constant: calibrate with `tools	v_checks.cmd` (runs the same flash + beep at -150/-100/-50/0).
+  - *Cast log:* every widget cast (never the tests) writes `%LOCALAPPDATA%\BatteryFloat\cast-last.txt` while it starts and runs
+    (overwritten by the next cast, 300 KB at most): the TV, the target, the engine, the ffmpeg command lines, the TV's messages, the state
+    changes and why it ended. A closed link says how long after the offer and what the capture was doing ("...before any picture was sent
+    (it had sent nothing back)"), so a failure can be read afterwards.
   - *Start:* about 1.4 to 2.8 s to the first picture on the TV with the encoder cached; the very first cast after an install
     spends 3 to 6 s probing which encoder works (QSV or x264) and caches the answer in `%LOCALAPPDATA%\BatteryFloat\cast-encoder.txt`.
   - If the TV does not take the mirroring app, or the capture cannot start, the widget says why in the notice and carries on
@@ -117,6 +130,15 @@ cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
   capturing the window directly gives black frames for Chrome, Edge and Electron apps. So what is on top of that area is what
   the TV shows. Sound is what the PC plays (WASAPI loopback, read through COM), AAC in the stream; if the playback device cannot
   be opened the notice says *(no sound)*. The PC's own volume and mute apply: a muted PC casts silence.
+- **Playback controls.** While a cast runs the bar shows a card under the top row (and the tray menu has *Pause the cast* / *Resume the cast*
+  for a file). A **file** the TV plays itself: a seek bar with the elapsed and total time (click or drag to jump, it follows the TV's own
+  status), **-10 s**, **play / pause**, **+10 s**, the TV's **volume** slider with **mute**, and **Stop**. A **converted** file or a
+  **screen / window** cast is live, so it has no seek bar: only the TV's volume, mute and Stop (the volume works on the native Cast
+  Streaming and the ffmpeg stream, not through the Chrome engine). The widget asks the TV for its status every 3 s, only while a file
+  is cast (a screen cast asks once); the position between answers is counted locally. The commands are the Cast media protocol
+  (PAUSE, PLAY, SEEK to an absolute time) and the receiver's SET_VOLUME; `cast_fake_receiver.py` answers them for the tests
+  (`--duration`), and `batteryfloat.exe --cast-demo <folder>` draws the card (cast-7 .. cast-9). Not done: a Space-bar shortcut
+  (the bar never takes keyboard focus).
 - **While casting** the button reads **Stop cast - <TV>**: one click stops it. So does the tray menu (right-click > *Stop cast*),
   which also works while the bar is hidden by a fullscreen app. While a cast runs the bar asks Windows to stay out of screen
   capture (Windows 10 2004 and later), so it should not show on the TV.

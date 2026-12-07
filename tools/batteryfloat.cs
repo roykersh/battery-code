@@ -2224,7 +2224,7 @@ namespace BatteryFloat
 
         // ---------------- controls row (keep awake, Claude accounts, Taildrop targets), file shelf, hint line
 
-        class Hit { public RectangleF R; public string Id, Tip; public Action Click; }
+        class Hit { public RectangleF R; public string Id, Tip; public Action Click; public Action<float, bool> Drag; public float X0, X1; }
         class ShelfItem { public string FilePath, Name, Status = "", Error; public Bitmap Thumb; public bool Folder, Removed; }
 
         const float CtlH = 58, HintH = 20, AwakeW = 112, AccW = 160, TgtW = 82, ChipW = 186, ShelfH = 46;
@@ -2640,6 +2640,14 @@ namespace BatteryFloat
             return null;
         }
 
+        // a slider: pressing / dragging inside [x0, x1] calls drag(0..1, false) and releasing calls drag(.., true)
+        void AddSlider(RectangleF r, string id, string tip, float x0, float x1, Action<float, bool> drag)
+        {
+            var h = new Hit();
+            h.R = r; h.Id = id; h.Tip = tip; h.Drag = drag; h.X0 = x0; h.X1 = x1;
+            hits.Add(h);
+        }
+
         void AddHit(RectangleF r, string id, string tip, Action click)
         {
             var h = new Hit();
@@ -2711,6 +2719,7 @@ namespace BatteryFloat
             foreach (Target t in targets) { VLine(g, x, y, CtlH * s, a); DrawTarget(g, t, x, y, a); x += TgtW * s; }
             y += CtlH * s;
             if (castPanel) y = DrawCastPanel(g, ox, y, a);
+            else if (castCtlMode != 0) y = DrawCastCtl(g, ox, y, a);
             if (shelf.Count > 0)
             {
                 HLine(g, ox + PadX * s, y, inner, a);
@@ -3015,6 +3024,133 @@ namespace BatteryFloat
 
         int CastRows() { return castMode == "windows" ? Math.Max(1, Math.Min(castWins.Count, 7)) : Math.Max(1, castTvs.Count); }
 
+        // ---- the playback card: while a cast runs (and the TV list is closed) the bar shows what the TV is doing and lets you steer it.
+        // A file the TV plays itself: seek bar with elapsed / total, -10 s, play / pause, +10 s. Any cast the native link carries: the TV's volume + mute.
+        // Stop is always there. Everything the TV reports comes back through CastSession (status poll, only while casting).
+        const float CtlSeekH = 22, CtlRowH = 34;
+        int castCtlMode;                      // 0 none, 1 volume + stop, 2 seek bar + buttons + volume + stop (set by Relayout)
+        Hit dragHit; float dragFrac; long dragVolAt, lastCtlRender;
+
+        int CastCtlModeNow()
+        {
+            CastSession c = castSess;
+            if (castPanel || castState != "casting" || c == null) return 0;
+            return c.HasMediaControls ? 2 : (c.HasVolume ? 1 : 0);
+        }
+
+        float CastCtlH() { return castCtlMode == 0 ? 0 : (6 + (castCtlMode == 2 ? CtlSeekH : 0) + CtlRowH + 4) * s; }
+
+        internal int CastCtlModeForTest { get { return castCtlMode; } }
+
+        static string FmtTime(double sec)
+        {
+            if (sec < 0 || double.IsNaN(sec)) sec = 0;
+            int t = (int)sec, h = t / 3600, m = t / 60 % 60, ss = t % 60;
+            return h > 0 ? h + ":" + m.ToString("00") + ":" + ss.ToString("00") : m + ":" + ss.ToString("00");
+        }
+
+        void DrawSlider(Graphics g, float x0, float x1, float cy, float frac, bool hot, Color fill, float a)
+        {
+            frac = Clamp01(frac);
+            float th = 4 * s, kx = x0 + (x1 - x0) * frac;
+            using (var b = new SolidBrush(A(cTrack, a))) g.FillRectangle(b, x0, cy - th / 2, x1 - x0, th);
+            using (var b = new SolidBrush(A(fill, a))) g.FillRectangle(b, x0, cy - th / 2, Math.Max(0, kx - x0), th);
+            float kr = (hot ? 7 : 5.5f) * s;
+            using (var b = new SolidBrush(A(cText, a))) g.FillEllipse(b, kx - kr, cy - kr, kr * 2, kr * 2);
+        }
+
+        void DrawPlayIcon(Graphics g, float cx, float cy, bool playShape, Color c, float a)
+        {
+            using (var b = new SolidBrush(A(c, a)))
+            {
+                float u = 7 * s;
+                if (playShape) g.FillPolygon(b, new[] { new PointF(cx - u * 0.6f, cy - u), new PointF(cx - u * 0.6f, cy + u), new PointF(cx + u * 0.95f, cy) });
+                else { g.FillRectangle(b, cx - u * 0.75f, cy - u, u * 0.55f, u * 2); g.FillRectangle(b, cx + u * 0.2f, cy - u, u * 0.55f, u * 2); }
+            }
+        }
+
+        void DrawSpeaker(Graphics g, float cx, float cy, bool muted, float level, Color c, float a)
+        {
+            float u = 6 * s;
+            using (var b = new SolidBrush(A(c, a)))
+            using (var p = new Pen(A(c, a), Math.Max(1.4f, 1.5f * s)))
+            {
+                g.FillPolygon(b, new[] { new PointF(cx - u * 1.5f, cy - u * 0.5f), new PointF(cx - u * 0.7f, cy - u * 0.5f), new PointF(cx + u * 0.2f, cy - u * 1.2f),
+                    new PointF(cx + u * 0.2f, cy + u * 1.2f), new PointF(cx - u * 0.7f, cy + u * 0.5f), new PointF(cx - u * 1.5f, cy + u * 0.5f) });
+                if (muted || level <= 0.001f) { g.DrawLine(p, cx + u * 0.7f, cy - u * 0.6f, cx + u * 1.6f, cy + u * 0.6f); g.DrawLine(p, cx + u * 1.6f, cy - u * 0.6f, cx + u * 0.7f, cy + u * 0.6f); }
+                else
+                {
+                    g.DrawArc(p, cx - u * 0.6f, cy - u * 0.7f, u * 1.6f, u * 1.4f, -50, 100);
+                    if (level > 0.5f) g.DrawArc(p, cx - u * 1.1f, cy - u * 1.2f, u * 2.6f, u * 2.4f, -50, 100);
+                }
+            }
+        }
+
+        // a button with a drawn icon (or text) inside
+        void CtlButton(Graphics g, RectangleF r, string id, string tip, float a, Action<Graphics, RectangleF> icon, Action click)
+        {
+            Color fill = hoverId == id ? Color.FromArgb(255, 64, 64, 76) : Color.FromArgb(255, 36, 36, 42);
+            FillRound(g, r, A(fill, a));
+            icon(g, r);
+            AddHit(r, id, tip, click);
+        }
+
+        float DrawCastCtl(Graphics g, float ox, float y, float a)
+        {
+            CastSession c = castSess;
+            float inner = We - PadX * s * 2, x0 = ox + PadX * s;
+            HLine(g, x0, y, inner, a);
+            y += 6 * s;
+            if (c == null) return y + CastCtlH() - 6 * s;
+            float left = x0 + 12 * s, right = x0 + inner - 12 * s;
+            StringFormat near = Near();
+            var far = new StringFormat(sfCenter); far.Alignment = StringAlignment.Far;
+            if (castCtlMode == 2)
+            {
+                double dur = c.MediaDuration;
+                bool dragging = dragHit != null && dragHit.Id == "ctl:seek";
+                double pos = dragging && dur > 0 ? dragFrac * dur : c.Position();
+                float bx0 = left + 54 * s, bx1 = right - 54 * s;
+                DrawText(g, FmtTime(pos), fDetail, cText, a, new RectangleF(left, y, 48 * s, CtlSeekH * s), far);
+                DrawText(g, dur > 0 ? FmtTime(dur) : "--:--", fDetail, cDetail, a, new RectangleF(bx1 + 8 * s, y, 56 * s, CtlSeekH * s), near);
+                DrawSlider(g, bx0, bx1, y + CtlSeekH * s / 2f, dur > 0 ? (float)(pos / dur) : 0f, dragging || hoverId == "ctl:seek", cBlue, a);
+                if (dur > 0)
+                    AddSlider(new RectangleF(bx0 - 8 * s, y, bx1 - bx0 + 16 * s, CtlSeekH * s), "ctl:seek", "Click or drag to jump to a spot", bx0, bx1,
+                        delegate (float f, bool fin) { if (fin) c.Seek(f * c.MediaDuration); else dragFrac = f; });
+                y += CtlSeekH * s;
+            }
+            float by = y + 3 * s, bh = 28 * s, x = left;
+            if (castCtlMode == 2)
+            {
+                CtlButton(g, new RectangleF(x, by, 52 * s, bh), "ctl:back", "Back 10 seconds", a, delegate (Graphics gg, RectangleF r) { DrawText(gg, "-10 s", fName, cText, a, r, sfCenter); }, delegate { c.SeekBy(-10); Render(); });
+                x += 58 * s;
+                bool paused = c.Paused;
+                CtlButton(g, new RectangleF(x, by, 46 * s, bh), "ctl:play", paused ? "Resume" : "Pause", a,
+                    delegate (Graphics gg, RectangleF r) { DrawPlayIcon(gg, r.X + r.Width / 2f, r.Y + r.Height / 2f, paused, cText, a); }, delegate { c.TogglePause(); Render(); });
+                x += 52 * s;
+                CtlButton(g, new RectangleF(x, by, 52 * s, bh), "ctl:fwd", "Forward 10 seconds", a, delegate (Graphics gg, RectangleF r) { DrawText(gg, "+10 s", fName, cText, a, r, sfCenter); }, delegate { c.SeekBy(10); Render(); });
+                x += 52 * s + 22 * s;
+            }
+            // the TV's volume
+            float lvl = (float)Math.Max(0, c.VolLevel);
+            bool muted = c.VolMuted;
+            CtlButton(g, new RectangleF(x, by, 34 * s, bh), "ctl:mute", muted ? "Unmute the TV" : "Mute the TV", a,
+                delegate (Graphics gg, RectangleF r) { DrawSpeaker(gg, r.X + r.Width / 2f, r.Y + r.Height / 2f, muted, lvl, cText, a); }, delegate { c.ToggleMute(); Render(); });
+            x += 40 * s;
+            float vx0 = x, vx1 = x + 120 * s;
+            bool vdrag = dragHit != null && dragHit.Id == "ctl:vol";
+            DrawSlider(g, vx0, vx1, by + bh / 2f, muted ? 0f : lvl, vdrag || hoverId == "ctl:vol", muted ? cDim : cBlue, a);
+            AddSlider(new RectangleF(vx0 - 8 * s, by, vx1 - vx0 + 16 * s, bh), "ctl:vol", "TV volume: click or drag", vx0, vx1,
+                delegate (float f, bool fin)
+                {
+                    long now = clock.ElapsedMilliseconds;
+                    if (fin || now - dragVolAt > 150) { dragVolAt = now; c.SetVolume(f); } else c.VolLevel = f;
+                });
+            DrawText(g, c.VolLevel < 0 ? "" : Math.Round((muted ? 0 : lvl) * 100) + "%", fDetail, cDetail, a, new RectangleF(vx1 + 8 * s, by, 44 * s, bh), near);
+            DrawBtn(g, new RectangleF(right - 64 * s, by, 64 * s, bh), "Stop", "ctl:stop", "Stop the cast on " + castTvName, true, a, delegate { StopCast(); });
+            return y + (CtlRowH + 4) * s;
+        }
+
         float CastPanelH()
         {
             if (!castPanel) return 0;
@@ -3110,16 +3246,18 @@ namespace BatteryFloat
                 Notice(state == "error" ? "Cast failed: " + msg : msg);
                 Peek();   // the bar may be closed: show why the TV went dark
             }
+            Relayout();
             Render();
         }
 
         void StopCast()
         {
             CastSession sess = castSess;
-            castSess = null; castState = "";
+            castSess = null; castState = ""; dragHit = null;
             CaptureShield();
             if (sess != null) sess.Stop(false);
             Notice("Cast stopped");
+            Relayout(); Render();
         }
 
         void CaptureShield() { if (IsHandleCreated && !full) CastWin.HideFromCapture(Handle, castState != ""); }
@@ -3304,8 +3442,10 @@ namespace BatteryFloat
             // device row (only with devices), controls row, shelf row (only with files), hint line
             float inner = Math.Max(Math.Max(DevW(), CtlW()), Math.Max(ShelfW(), 380 * s));
             if (castPanel) inner = Math.Max(inner, CastMinW * s);
+            castCtlMode = CastCtlModeNow();
+            if (castCtlMode != 0) inner = Math.Max(inner, 480 * s);
             We = PadX * s * 2 + inner;
-            He = PadTop * s + (items.Count > 0 ? SegH * s : 0) + CtlH * s + CastPanelH() + (shelf.Count > 0 ? ShelfH * s : 0) + HintH * s + PadBottom * s;
+            He = PadTop * s + (items.Count > 0 ? SegH * s : 0) + CtlH * s + CastPanelH() + CastCtlH() + (shelf.Count > 0 ? ShelfH * s : 0) + HintH * s + PadBottom * s;
         }
 
         // ---------------- data
@@ -3558,7 +3698,7 @@ namespace BatteryFloat
             }
             else
             {
-                if (Inside(c, We, He, 14 * s) || menu.Visible || picker.Visible || dragOver || dialogOpen || now < peekUntil) leaveSince = -1;
+                if (Inside(c, We, He, 14 * s) || menu.Visible || picker.Visible || dragOver || dialogOpen || dragHit != null || now < peekUntil) leaveSince = -1;
                 else if (leaveSince < 0) leaveSince = now;
                 else if (now - leaveSince >= 180) { SetOpen(false); return; }
                 if (prog >= 1f && !demo)
@@ -3566,6 +3706,11 @@ namespace BatteryFloat
                     Hit h = HitAt(c.X - pushX, c.Y - pushY);
                     string id = h == null ? null : h.Id;
                     if (id != hoverId) { hoverId = id; Render(); }
+                    if (castCtlMode != 0 || castState == "casting")
+                    {
+                        if (CastCtlModeNow() != castCtlMode) { Relayout(); Render(); }
+                        else if (castCtlMode == 2 && dragHit == null && now - lastCtlRender >= 500) { lastCtlRender = now; Render(); }   // the position moves
+                    }
                 }
             }
         }
@@ -3915,6 +4060,8 @@ namespace BatteryFloat
         internal int TvCount { get { return castTvs.Count; } }
         internal Bitmap Shot() { open = true; prog = 1f; Relayout(); lock (hits) return RenderBitmap(); }
         internal bool ClickHit(string id) { Hit h; lock (hits) h = hits.FirstOrDefault(x => x.Id == id); if (h == null || h.Click == null) return false; h.Click(); return true; }
+        internal CastSession Sess { get { return castSess; } }
+        internal bool DragHit(string id, float frac, bool fin) { Hit h; lock (hits) h = hits.FirstOrDefault(x => x.Id == id); if (h == null || h.Drag == null) return false; h.Drag(frac, fin); return true; }
         internal List<string> HitIds() { lock (hits) return hits.Select(x => x.Id).ToList(); }
         internal void SetCastEnabled(bool on) { cfg = new Settings(); cfg.Cast = on; Relayout(); }
         internal void SetCast(List<CastTv> tvs, string ffmpeg, string fgApp) { castTvs = tvs; castFfmpeg = ffmpeg; castFgApp = fgApp ?? ""; Relayout(); }
@@ -3931,6 +4078,7 @@ namespace BatteryFloat
         }
         internal string HintForTest(string hover) { hoverId = hover; string h = HintText(); hoverId = null; return h; }
         internal float BarWidth { get { return We; } }
+        internal float BarHeight { get { return He; } }
         internal bool CastButtonShown { get { return CastOn; } }
 
         // batteryfloat.exe --cast-demo <folder>: PNGs of the Cast button and its panel with made-up TVs (no network, no ffmpeg)
@@ -3993,7 +4141,19 @@ namespace BatteryFloat
             var sw = Stopwatch.StartNew();
             while (isl.castState != "casting" && sw.ElapsedMilliseconds < 5000) Thread.Sleep(50);
             isl.Shot();
-            save("cast-7-casting.png", "Casting: the button reads Stop cast - Bedroom TV; one click stops it");
+            save("cast-7-casting.png", "Casting a file: seek bar, -10 s / play-pause / +10 s, the TV's volume and Stop appear under the buttons");
+            isl.ClickHit("ctl:play");
+            isl.Shot();
+            save("cast-8-paused.png", "Paused from the bar (the same button resumes)");
+            isl.ClickHit("cast");
+            isl.Shot();
+            isl.ClickHit("cast");
+            isl.Shot();
+            isl.ClickHit("tv:demo1:screen");
+            sw = Stopwatch.StartNew();
+            while (isl.castState != "casting" && sw.ElapsedMilliseconds < 5000) Thread.Sleep(50);
+            isl.Shot();
+            save("cast-9-screen-volume.png", "Casting the screen or an app: the TV's volume, mute and Stop");
             isl.ClickHit("cast");
             isl.Shot();
             return 0;
@@ -4161,13 +4321,16 @@ namespace BatteryFloat
             var miClaude = new ToolStripMenuItem("Claude accounts");
             var miClear = new ToolStripMenuItem("Clear the shelf", null, delegate { ClearShelf(); });
             var miCast = new ToolStripMenuItem("Cast to a TV...", null, delegate { Peek(); if (castState != "") StopCast(); else if (!castPanel) OpenCast(); });
-            menu.Items.AddRange(new ToolStripItem[] { miAwake, miCast, miClaude, miClear, new ToolStripSeparator(), miAuto, miFull, miRefresh, miDiag, new ToolStripSeparator(), miExit });
+            var miPause = new ToolStripMenuItem("Pause the cast", null, delegate { CastSession c = castSess; if (c != null) { c.TogglePause(); Render(); } });
+            menu.Items.AddRange(new ToolStripItem[] { miAwake, miCast, miPause, miClaude, miClear, new ToolStripSeparator(), miAuto, miFull, miRefresh, miDiag, new ToolStripSeparator(), miExit });
             menu.Opening += delegate
             {
                 miAuto.Checked = cfg.Autostart; miFull.Checked = cfg.HideFullscreen;
                 miAwake.Checked = awake;
                 miCast.Visible = CastOn;
                 miCast.Text = castState != "" ? "Stop cast - " + castTvName : "Cast to a TV...";
+                miPause.Visible = CastOn && castSess != null && castSess.HasMediaControls;
+                miPause.Text = castSess != null && castSess.Paused ? "Resume the cast" : "Pause the cast";
                 miClear.Enabled = shelf.Count > 0;
                 miClaude.DropDownItems.Clear();
                 miClaude.DropDownItems.Add(new ToolStripMenuItem("Save current Claude login as a slot", null, delegate { SaveLoginNow(); }));
@@ -4192,9 +4355,47 @@ namespace BatteryFloat
             };
         }
 
+        static float SliderFrac(Hit h, int x) { return h.X1 > h.X0 ? Clamp01((x - h.X0) / (h.X1 - h.X0)) : 0f; }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            base.OnMouseDown(e);
+            if (e.Button == MouseButtons.Left && open && prog >= 1f && !demo)
+            {
+                Hit h = HitAt(e.X, e.Y);
+                if (h != null && h.Drag != null)
+                {
+                    dragHit = h; dragFrac = SliderFrac(h, e.X);
+                    Capture = true;
+                    try { h.Drag(dragFrac, false); } catch { }
+                    Render();
+                }
+            }
+        }
+
+        protected override void OnMouseMove(MouseEventArgs e)
+        {
+            base.OnMouseMove(e);
+            Hit h = dragHit;
+            if (h != null && (e.Button & MouseButtons.Left) != 0)
+            {
+                dragFrac = SliderFrac(h, e.X);
+                try { h.Drag(dragFrac, false); } catch { }
+                Render();
+            }
+        }
+
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            if (dragHit != null && e.Button == MouseButtons.Left)
+            {
+                Hit h = dragHit; dragHit = null; Capture = false;
+                dragFrac = SliderFrac(h, e.X);
+                try { h.Drag(dragFrac, true); } catch { }
+                Render();
+                return;
+            }
             if (e.Button == MouseButtons.Left && open && prog >= 1f && !demo)
             {
                 Hit h = HitAt(e.X, e.Y);
@@ -6903,6 +7104,7 @@ namespace BatteryFloat
                 State = state; Message = message;
             }
             Log("STATE " + state + "  " + message);
+            if (state == "casting") StartMediaPoll();
             if (state == "casting" && scopedAudio && AudioIncluded && !pcMuted) { pcMuted = CastMute.On(); Log("PC " + (pcMuted ? "muted for the cast (restored when it ends)" : "left as it was")); }
             Action<CastSession, string, string> cb = OnState;
             if (cb != null) try { cb(this, state, message); } catch { }
@@ -7293,6 +7495,8 @@ namespace BatteryFloat
         void DemoRun()
         {
             if (stopping.WaitOne(900)) return;
+            if (Target.File != null) lock (mediaLk) { mediaSessionId = 1; PlayerState = "PLAYING"; MediaDuration = 5400; MediaTime = 1260; mediaStamp = clockMs.ElapsedMilliseconds; VolLevel = 0.6; }
+            else lock (mediaLk) VolLevel = 0.6;
             Set("casting", Target.File != null ? "Playing " + Target.Label + " on " + Tv.Name : "Casting to " + Tv.Name);
             stopping.WaitOne();
         }
@@ -7426,7 +7630,7 @@ namespace BatteryFloat
         {
             Dictionary<string, object> d = J(m.Json);
             string type = S(d, "type");
-            if (m.Ns == CastLink.NsRecv || m.Ns == CastLink.NsConn) Log("TV " + m.Ns.Substring(m.Ns.LastIndexOf('.') + 1) + " " + (m.Json.Length > 500 ? m.Json.Substring(0, 500) : m.Json));
+            if ((m.Ns == CastLink.NsRecv && !(pollStarted && type == "RECEIVER_STATUS" && State == "casting")) || m.Ns == CastLink.NsConn) Log("TV " + m.Ns.Substring(m.Ns.LastIndexOf('.') + 1) + " " + (m.Json.Length > 500 ? m.Json.Substring(0, 500) : m.Json));
             if (m.Ns == CastLink.NsRecv)
             {
                 if (type == "RECEIVER_STATUS")
@@ -7437,6 +7641,7 @@ namespace BatteryFloat
                     {
                         object apps;
                         var sd = (Dictionary<string, object>)st;
+                        UpdateVolume(sd);
                         if (sd.TryGetValue("applications", out apps) && apps is System.Collections.IEnumerable)
                             foreach (object a in (System.Collections.IEnumerable)apps)
                             {
@@ -7467,7 +7672,7 @@ namespace BatteryFloat
             else if (m.Ns == CastLink.NsMedia)
             {
                 Action<string> tr = Trace;
-                if (tr != null) try { tr(m.Json.Length > 600 ? m.Json.Substring(0, 600) : m.Json); } catch { }
+                if (tr != null && !(pollStarted && type == "MEDIA_STATUS" && !StateChanges(d))) try { tr(m.Json.Length > 600 ? m.Json.Substring(0, 600) : m.Json); } catch { }
                 if (type == "LOAD_FAILED" || type == "INVALID_REQUEST" || type == "LOAD_CANCELLED")
                 {
                     if (State == "casting") End("The TV stopped the stream.");
@@ -7481,12 +7686,180 @@ namespace BatteryFloat
                         {
                             var sd = o as Dictionary<string, object>;
                             string ps = S(sd, "playerState"), why = S(sd, "idleReason");
+                            UpdateMedia(sd);
                             if (ps == "PLAYING" || ps == "BUFFERING") { mediaPlayed = true; mediaOk.Set(); }
                             else if (ps == "IDLE" && why == "ERROR") { if (State == "casting") End("The TV couldn't keep playing the stream."); else { failText = "The TV couldn't play the stream." + FirewallHint(); mediaOk.Set(); } }
                             else if (ps == "IDLE" && mediaPlayed && (why == "CANCELLED" || why == "INTERRUPTED" || why == "FINISHED")) End("The cast ended on the TV.");
                         }
                 }
             }
+        }
+
+        // does this media status say something new (another player state)? the 3-second poll's repeats stay out of the log
+        bool StateChanges(Dictionary<string, object> d)
+        {
+            object arr;
+            if (d != null && d.TryGetValue("status", out arr) && arr is System.Collections.IEnumerable)
+                foreach (object o in (System.Collections.IEnumerable)arr)
+                {
+                    string ps = S(o as Dictionary<string, object>, "playerState");
+                    if (ps != null && ps != PlayerState) return true;
+                }
+            return false;
+        }
+
+        // ---- playback controls: a file the TV plays itself (Default Media Receiver) can be paused, sought and read back; the volume is the TV's
+        // (receiver status) and works for any cast the native link carries. Nothing polls unless a cast is running: one small thread, only
+        // while casting, asking the TV for its status every few seconds (the position in between is extrapolated locally).
+        public double MediaTime, MediaDuration, VolLevel = -1;
+        public string PlayerState = "";
+        public bool VolMuted;
+        int mediaSessionId;
+        long mediaStamp;                                   // Environment.TickCount64-like (Stopwatch ms) when MediaTime was valid
+        static readonly Stopwatch clockMs = Stopwatch.StartNew();
+        readonly object mediaLk = new object();
+        bool pollStarted;
+
+        public bool HasMediaControls { get { return State == "casting" && Target.File != null && (FileMode == "direct" || Demo) && mediaSessionId != 0 && (link != null || Demo); } }
+        public bool HasVolume { get { return State == "casting" && (link != null || Demo) && chrome == null; } }
+        public bool Paused { get { return PlayerState == "PAUSED"; } }
+
+        static double Num(object o)
+        {
+            try { return o == null ? 0 : Convert.ToDouble(o, CultureInfo.InvariantCulture); } catch { return 0; }
+        }
+
+        // the current position: the TV's last report plus the time since, while it is playing
+        public double Position()
+        {
+            lock (mediaLk)
+            {
+                double t = MediaTime;
+                if (PlayerState == "PLAYING") t += (clockMs.ElapsedMilliseconds - mediaStamp) / 1000.0;
+                if (MediaDuration > 0 && t > MediaDuration) t = MediaDuration;
+                return t < 0 ? 0 : t;
+            }
+        }
+
+        void UpdateMedia(Dictionary<string, object> sd)
+        {
+            if (sd == null) return;
+            lock (mediaLk)
+            {
+                object v;
+                if (sd.TryGetValue("mediaSessionId", out v)) { int id = (int)Num(v); if (id != 0) mediaSessionId = id; }
+                string ps = S(sd, "playerState");
+                if (ps != null) PlayerState = ps;
+                if (sd.TryGetValue("currentTime", out v)) { MediaTime = Num(v); mediaStamp = clockMs.ElapsedMilliseconds; }
+                if (sd.TryGetValue("media", out v) && v is Dictionary<string, object>)
+                {
+                    object du;
+                    if (((Dictionary<string, object>)v).TryGetValue("duration", out du) && Num(du) > 0) MediaDuration = Num(du);
+                }
+                if (sd.TryGetValue("volume", out v)) UpdateVolumeFrom(v);
+            }
+        }
+
+        void UpdateVolume(Dictionary<string, object> sd)
+        {
+            object v;
+            if (sd != null && sd.TryGetValue("volume", out v)) lock (mediaLk) UpdateVolumeFrom(v);
+        }
+
+        void UpdateVolumeFrom(object v)
+        {
+            var vd = v as Dictionary<string, object>;
+            if (vd == null) return;
+            object x;
+            if (vd.TryGetValue("level", out x)) VolLevel = Math.Max(0, Math.Min(1, Num(x)));
+            if (vd.TryGetValue("muted", out x) && x is bool) VolMuted = (bool)x;
+        }
+
+        // sends on a pool thread: the click path never waits on the TV's socket
+        void SendAsync(string dst, string ns, string json, string what)
+        {
+            CastLink l = link;
+            if (l == null || dst == null) return;
+            ThreadPool.QueueUserWorkItem(delegate { try { l.Send(dst, ns, json); } catch (Exception ex) { Log("CONTROL " + what + " failed: " + ex.Message); } });
+        }
+
+        void MediaCmd(string type, string extra)
+        {
+            CastLink l = link; int ms = mediaSessionId;
+            if (l == null || ms == 0) return;
+            Log("CONTROL " + type + extra);
+            SendAsync(transportId, CastLink.NsMedia, "{\"type\":\"" + type + "\",\"mediaSessionId\":" + ms + extra + ",\"requestId\":" + l.NextId() + "}", type);
+        }
+
+        void Optimistic(string state, double? to)
+        {
+            lock (mediaLk)
+            {
+                double now = Position();
+                MediaTime = to.HasValue ? to.Value : now; mediaStamp = clockMs.ElapsedMilliseconds;
+                if (state != null) PlayerState = state;
+            }
+        }
+
+        public void Pause() { if (!HasMediaControls) return; Optimistic("PAUSED", null); MediaCmd("PAUSE", ""); }
+        public void Play() { if (!HasMediaControls) return; Optimistic("PLAYING", null); MediaCmd("PLAY", ""); }
+        public void TogglePause() { if (Paused) Play(); else Pause(); }
+
+        public void Seek(double sec)
+        {
+            if (!HasMediaControls) return;
+            double max = MediaDuration > 1 ? MediaDuration - 0.5 : double.MaxValue;
+            sec = Math.Max(0, Math.Min(max, sec));
+            Optimistic(null, sec);
+            MediaCmd("SEEK", ",\"currentTime\":" + sec.ToString("0.###", CultureInfo.InvariantCulture));
+        }
+
+        public void SeekBy(double delta) { Seek(Position() + delta); }
+
+        public void SetVolume(double level)
+        {
+            if (!HasVolume) return;
+            level = Math.Max(0, Math.Min(1, level));
+            lock (mediaLk) { VolLevel = level; if (level > 0) VolMuted = false; }
+            CastLink l = link;
+            Log("CONTROL SET_VOLUME " + level.ToString("0.00", CultureInfo.InvariantCulture));
+            if (l != null) SendAsync("receiver-0", CastLink.NsRecv, "{\"type\":\"SET_VOLUME\",\"volume\":{\"level\":" + level.ToString("0.###", CultureInfo.InvariantCulture) + (level > 0 ? ",\"muted\":false" : "") + "},\"requestId\":" + l.NextId() + "}", "SET_VOLUME");
+        }
+
+        public void SetMuted(bool muted)
+        {
+            if (!HasVolume) return;
+            lock (mediaLk) VolMuted = muted;
+            CastLink l = link;
+            Log("CONTROL MUTE " + muted);
+            if (l != null) SendAsync("receiver-0", CastLink.NsRecv, "{\"type\":\"SET_VOLUME\",\"volume\":{\"muted\":" + (muted ? "true" : "false") + "},\"requestId\":" + l.NextId() + "}", "SET_VOLUME");
+        }
+
+        public void ToggleMute() { SetMuted(!VolMuted); }
+
+        public void RequestStatus()
+        {
+            CastLink l = link;
+            if (l == null) return;
+            SendAsync("receiver-0", CastLink.NsRecv, "{\"type\":\"GET_STATUS\",\"requestId\":" + l.NextId() + "}", "GET_STATUS");
+            if (HasMediaControls) SendAsync(transportId, CastLink.NsMedia, "{\"type\":\"GET_STATUS\",\"requestId\":" + l.NextId() + "}", "GET_STATUS");
+        }
+
+        // one status request now (the volume), and for a file every 3 s until the cast ends
+        void StartMediaPoll()
+        {
+            lock (mediaLk) { if (pollStarted || Demo || link == null || chrome != null) return; pollStarted = true; }
+            var t = new Thread(delegate ()
+            {
+                try
+                {
+                    RequestStatus();
+                    if (Target.File == null) return;          // a screen / window cast: the volume is read once, then only on a change
+                    while (!stopping.WaitOne(3000)) { if (State != "casting") break; RequestStatus(); }
+                }
+                catch (Exception ex) { Log("POLL " + ex.Message); }
+            });
+            t.IsBackground = true; t.Name = "cast-status"; t.Start();
         }
 
         // why the TV closed the link, for the notice: how long after the offer, and what our side was doing (the capture's own error if it had died)

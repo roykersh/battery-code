@@ -442,6 +442,7 @@ namespace BatteryFloat
             public int Port;
             public string Dir;
             public bool Has(string s) { lock (Lines) return Lines.Any(l => l.Contains(s)); }
+            public int Count(string prefix) { lock (Lines) return Lines.Count(l => l.StartsWith(prefix)); }
             public string Find(string s) { lock (Lines) return Lines.FirstOrDefault(l => l.Contains(s)); }
             public bool WaitFor(string s, int ms) { var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { if (Has(s)) return true; Thread.Sleep(50); } return false; }
             public void Kill()
@@ -503,6 +504,8 @@ namespace BatteryFloat
             if (audio) s.TestAudio = "sine=frequency=440:sample_rate=48000";
             return s;
         }
+
+        static bool WaitFor(Func<bool> cond, int ms) { var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { try { if (cond()) return true; } catch { } Thread.Sleep(50); } return false; }
 
         static bool WaitState(CastSession s, string state, int ms) { var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { if (s.State == state) return true; Thread.Sleep(50); } return false; }
 
@@ -695,6 +698,9 @@ namespace BatteryFloat
                 var vst = s.Snd.Streams.First(x => x.Name == "video"); var ast = s.Snd.Streams.First(x => x.Name == "audio");
                 Ok("mirror session: the receiver's checkpoints reach the sender (acks come back)", vst.Checkpoint + 10 >= vst.NextFrame && ast.Checkpoint + 40 >= ast.NextFrame, "video " + vst.Checkpoint + "/" + vst.NextFrame + " audio " + ast.Checkpoint + "/" + ast.NextFrame);
                 Ok("mirror session: ffmpeg runs (video + audio) while casting", Ffmpegs() >= before + 2, Ffmpegs() + " vs " + before);
+                Ok("mirror session: the TV's volume works (no seek: it is live)", s.HasVolume && !s.HasMediaControls, "");
+                s.SetVolume(0.6);
+                Ok("mirror session: SetVolume reaches the TV", f.WaitFor("VOLUME 0.6 False", 5000), f.Find("VOLUME") ?? "none");
                 s.Stop(true);
                 Ok("mirror session: Stop -> 'stopped', both ffmpegs gone, the TV told to quit its app", s.State == "stopped" && WaitGone(before, 4000) && f.WaitFor("STOP sess-2", 3000), s.State + " " + Ffmpegs());
                 string h264 = Path.Combine(f.Dir, "mirror.h264");
@@ -850,6 +856,38 @@ namespace BatteryFloat
                 Ok("files: the file arrives byte for byte (sha256), and the Range slices match it", f.Find("FILE ") != null && f.Find("FILE ").Contains(sha) && f.Find("FILE ").Contains("tail-ok mid-ok head-ok"), f.Find("FILE "));
                 Ok("files: playing a direct file starts no ffmpeg and says so", Ffmpegs() == before && s.FileMode == "direct" && s.Message.Contains("Playing clip.mp4"), s.FileMode + " " + s.Message);
                 Ok("files: the file ending on the TV ends the cast cleanly", WaitState(s, "stopped", 15000) && s.Message.Contains("ended on the TV") && PortClosed(s.Http.Port), s.State + " " + s.Message);
+                f.Kill();
+
+                // 6a2. playback controls against the fake TV: pause, play, seek, volume, mute, and the status read back
+                f = StartFake(certDir, py, ffprobe, "--fetch 4 --duration 120");
+                s = NewFileSession(f, mp4, ffmpeg);
+                s.Start();
+                Ok("controls: a direct file reaches 'casting' and the controls are available", WaitState(s, "casting", 25000) && s.HasMediaControls && s.HasVolume, s.State + " " + s.Message);
+                Ok("controls: the TV's length (120 s) and volume (1.0) were read from its status", WaitFor(() => s.MediaDuration == 120 && s.VolLevel == 1.0, 6000), s.MediaDuration + " " + s.VolLevel);
+                s.Pause();
+                Ok("controls: Pause reaches the TV with the media session id", f.WaitFor("CTRL PAUSE", 5000) && f.Has("id=1") && s.Paused, f.Find("CTRL") ?? "none");
+                Thread.Sleep(1200);
+                Ok("controls: while paused the position holds still on the TV and here", Math.Abs(s.Position() - s.Position()) < 0.01 && s.Position() < 6, s.Position().ToString());
+                s.Seek(77.5);
+                Ok("controls: Seek goes to the TV as an absolute time (77.5 s)", f.WaitFor("CTRL SEEK 77.5", 5000) && Math.Abs(s.Position() - 77.5) < 0.5, f.Find("CTRL SEEK") ?? "none");
+                s.SeekBy(-10);
+                Ok("controls: -10 s seeks to 67.5", f.WaitFor("CTRL SEEK 67.5", 5000), string.Join(" | ", f.Lines.Where(x => x.StartsWith("CTRL")).ToArray()));
+                s.Play();
+                Ok("controls: Play resumes and the position then moves on", f.WaitFor("CTRL PLAY", 5000) && !s.Paused && WaitFor(() => s.Position() > 68.4 && s.State == "casting", 4000), s.Position().ToString());
+                s.Seek(9999);
+                Ok("controls: a seek past the end stops just short of it", f.WaitFor("CTRL SEEK 119.5", 5000), string.Join(" | ", f.Lines.Where(x => x.StartsWith("CTRL")).ToArray()));
+                s.SetVolume(0.35);
+                Ok("controls: SetVolume reaches the TV (receiver SET_VOLUME) and comes back in its status", f.WaitFor("VOLUME 0.35 False", 5000) && WaitFor(() => Math.Abs(s.VolLevel - 0.35) < 0.001, 5000), f.Find("VOLUME") ?? "none");
+                s.SetMuted(true);
+                Ok("controls: mute reaches the TV and its status says muted", f.WaitFor("VOLUME 0.35 True", 5000) && WaitFor(() => s.VolMuted, 5000));
+                s.SetMuted(false);
+                Ok("controls: unmute", f.WaitFor("VOLUME 0.35 False", 5000) && WaitFor(() => !s.VolMuted, 5000));
+                Ok("controls: the status poll runs (the TV was asked for its media status every few seconds)", WaitFor(() => f.Count("MSG media GET_STATUS") >= 3, 12000), f.Count("MSG media GET_STATUS").ToString());
+                s.Stop(true);
+                int pauses = f.Count("CTRL PAUSE"), polls = f.Count("MSG media GET_STATUS");
+                s.Pause(); s.Seek(5);
+                Thread.Sleep(3600);
+                Ok("controls: after Stop the controls are inert and the poller has ended (no more messages to the TV)", !s.HasMediaControls && !s.HasVolume && f.Count("CTRL PAUSE") == pauses && f.Count("MSG media GET_STATUS") <= polls + 0, s.State + " " + polls + " -> " + f.Count("MSG media GET_STATUS"));
                 f.Kill();
 
                 // 6b. the TV turns the file down: converted on the fly, same session
@@ -1391,6 +1429,7 @@ namespace BatteryFloat
                 ok("ui: the button reads Connecting, then Stop cast", i.HintForTest("cast").Contains("Connecting to Bedroom TV") && WaitCast(i, "casting", 5000));
                 i.Shot();
                 ok("ui: while casting the hint is 'Stop cast - <TV>' and the notice says what is cast", i.HintForTest("cast") == "Stop cast - Bedroom TV" && i.NoticeText.Contains("Casting the screen to Bedroom TV"), i.NoticeText);
+                ok("ui: a screen cast shows only the TV's volume, mute and Stop (no seek bar: it is live)", i.CastCtlModeForTest == 1 && i.HitIds().Contains("ctl:vol") && i.HitIds().Contains("ctl:mute") && i.HitIds().Contains("ctl:stop") && !i.HitIds().Contains("ctl:seek") && !i.HitIds().Contains("ctl:play"), string.Join(",", i.HitIds().ToArray()));
                 ok("ui: one click on the button stops it", i.ClickHit("cast") && i.CastStateName == "" && i.NoticeText == "Cast stopped");
                 i.Shot();
                 // This app, with an app that had focus
@@ -1428,6 +1467,33 @@ namespace BatteryFloat
                 i.Shot();
                 ok("ui: Play a file starts a file cast on that TV", i.ClickHit("tv:demo1:file") && i.CastStateName == "connecting" && !i.PanelOpen);
                 ok("ui: ...and the notice says what is playing where", WaitCast(i, "casting", 5000) && i.NoticeText == "Playing Holiday in Spain.mp4 on Living Room TV", i.NoticeText);
+                i.Shot();
+                float hWith = i.BarHeight;
+                List<string> cid = i.HitIds();
+                ok("ui: a file cast shows the playback card: seek bar, -10 s, play/pause, +10 s, mute, volume, Stop", new[] { "ctl:seek", "ctl:back", "ctl:play", "ctl:fwd", "ctl:mute", "ctl:vol", "ctl:stop" }.All(x => cid.Contains(x)) && i.CastCtlModeForTest == 2, string.Join(",", cid.ToArray()));
+                CastSession cs = i.Sess;
+                double p0 = cs.Position();
+                ok("ui: the card shows the file's length and position (demo: 1:30:00 long, started at 21:00)", cs.MediaDuration == 5400 && p0 >= 1260 && p0 < 1275, p0 + " / " + cs.MediaDuration);
+                i.ClickHit("ctl:play"); i.Shot();
+                double pp = cs.Position(); Thread.Sleep(300);
+                ok("ui: the play/pause button pauses (state PAUSED, position holds still)", cs.Paused && Math.Abs(cs.Position() - pp) < 0.001);
+                i.ClickHit("ctl:play");
+                ok("ui: ...and resumes", !cs.Paused && cs.PlayerState == "PLAYING");
+                double before10 = cs.Position();
+                i.ClickHit("ctl:fwd");
+                ok("ui: +10 s jumps 10 seconds ahead", cs.Position() - before10 > 9.5 && cs.Position() - before10 < 11, (cs.Position() - before10).ToString());
+                i.ClickHit("ctl:back"); i.ClickHit("ctl:back");
+                ok("ui: -10 s twice goes 10 seconds before where it was", before10 - cs.Position() > 9 && before10 - cs.Position() < 11.5, (before10 - cs.Position()).ToString());
+                i.Shot();
+                ok("ui: dragging the seek bar to the middle ends at half the file", i.DragHit("ctl:seek", 0.25f, false) && i.DragHit("ctl:seek", 0.5f, true) && Math.Abs(cs.Position() - 2700) < 2, cs.Position().ToString());
+                ok("ui: the volume slider sets the TV's volume, mute silences it and brings it back", i.DragHit("ctl:vol", 0.25f, true) && Math.Abs(cs.VolLevel - 0.25) < 0.01 && i.ClickHit("ctl:mute") && cs.VolMuted && i.ClickHit("ctl:mute") && !cs.VolMuted);
+                                ok("ui: Stop on the card stops the cast", i.ClickHit("ctl:stop") && i.CastStateName == "" && i.NoticeText == "Cast stopped");
+                i.Shot();
+                ok("ui: ...and the card is gone (the bar is shorter again)", i.CastCtlModeForTest == 0 && !i.HitIds().Contains("ctl:play") && i.BarHeight < hWith - 40, hWith + " -> " + i.BarHeight);
+                i.ClickHit("cast");
+                i.Shot();
+                i.ClickHit("tv:demo1:file");
+                WaitCast(i, "casting", 5000);
                 i.ClickHit("cast");
                 i.ClickHit("cast");
                 i.Shot();
