@@ -99,6 +99,20 @@ cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
     **not** muted (it cannot be, that capture goes silent with it). `cast_mute_pc=off` in `settings.ini` keeps the PC's sound on.
   - *Sound delay trim:* `cast_audio_offset_ms` (default 0, -1000..1000, milliseconds added to the audio stamps; negative = sound earlier)
     for a lip-sync that is off by a constant: calibrate with `tools	v_checks.cmd` (runs the same flash + beep at -150/-100/-50/0).
+  - *Sound sync, live.* While a screen / window cast runs on the built-in engine the bar's card has a **Sound sync** row: **-** moves the
+    sound 20 ms earlier against the picture (**Shift**: 100 ms), **+** 20 ms later, with a readout (*sound -80 ms*), range +-800 ms. It
+    applies to the next audio frames at once (the setting `cast_audio_offset_ms` is rewritten on every press, so the next cast starts there).
+    Later opens a gap of silence the size of the step; earlier leaves out the Opus frames (10 ms each) that would otherwise play on top of
+    the frame before, so the sound carries on back to back (a click of a few 10 ms, once per press). Sound late after the picture: press -.
+  - *What the stamps are made of (measured offline with `tools\lag_probe.py`, no TV):* a frame's stamp is its arrival time minus the chain's
+    fixed delay. x264 1080p: a frame handed to ffmpeg is on the pipe 7-12 ms later and complete (the next frame's delimiter) 41-45 ms later;
+    the stamp uses 60 ms. Opus 10 ms frames: 11 ms at best (one 10 ms chunk) plus ffmpeg's bursts of ~7 packets every 70 ms (the stamps
+    use media time, so the bursts do not matter); the stamp uses 35 ms. Both constants are 18-24 ms generous in the same direction, so
+    the picture and the sound are stamped within ~6 ms of each other: **the widget's own chain is not what makes the sound late**. What is
+    still unknown is the TV's audio against its video path, and the PC's own sound path (the loopback is taken at the mixer, before the
+    output device's buffer, which would make the sound EARLY on the TV, not late). Fixed: libopus' look-ahead (312 samples = 6.5 ms), which the
+    OFFER cannot tell the receiver to skip, is taken off the audio stamps. The cast log (`AUDIO capture ...`) lists the loopback's
+    reported stream latency and device period for the real device.
   - *Cast log:* every widget cast (never the tests) writes `%LOCALAPPDATA%\BatteryFloat\cast-last.txt` while it starts and runs
     (overwritten by the next cast, 300 KB at most): the TV, the target, the engine, the ffmpeg command lines, the TV's messages, the state
     changes and why it ended. A closed link says how long after the offer and what the capture was doing ("...before any picture was sent

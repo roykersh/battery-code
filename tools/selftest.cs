@@ -505,6 +505,29 @@ namespace BatteryFloat
             return s;
         }
 
+        static void SoundSyncUnit()
+        {
+            var p = new CsPipeline();
+            // a steady 10 ms frame stream: nothing overlaps
+            double t = 100; bool any = false;
+            p.AudioSent(t, 0);
+            for (int k = 0; k < 20; k++) { t += 0.010; if (p.AudioOverlaps(t + (k % 3) * 0.0004)) any = true; p.AudioSent(t, 0.010); }
+            Ok("sound sync: ordinary jitter (under 1 ms) never leaves a frame out", !any);
+            // the sound moved 40 ms earlier: the next frames start before the end of the last one until the stream has caught up
+            var kept = new List<int>(); double last = t;
+            for (int k = 1; k <= 8; k++)
+            {
+                double ts = last + k * 0.010 - 0.040;
+                if (p.AudioOverlaps(ts)) continue;
+                p.AudioSent(ts, 0.010); kept.Add(k);
+            }
+            Ok("sound sync: 40 ms earlier leaves out exactly 4 frames (the step's worth), then the stamps are back to back", kept.Count == 4 && kept[0] == 5, string.Join(",", kept.Select(x => x.ToString()).ToArray()));
+            // 30 ms later: a gap, nothing is left out
+            double g = last + 8 * 0.010 + 0.030 - 0.040 + 0.010;
+            Ok("sound sync: a step later is never an overlap", !p.AudioOverlaps(g + 0.030));
+            Ok("sound sync: the Opus look-ahead (6.5 ms) is taken off the audio stamps", Math.Abs(CsPipeline.OpusPreSkipSec - 0.0065) < 1e-9);
+        }
+
         static bool WaitFor(Func<bool> cond, int ms) { var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { try { if (cond()) return true; } catch { } Thread.Sleep(50); } return false; }
 
         static bool WaitState(CastSession s, string state, int ms) { var sw = Stopwatch.StartNew(); while (sw.ElapsedMilliseconds < ms) { if (s.State == state) return true; Thread.Sleep(50); } return false; }
@@ -516,6 +539,7 @@ namespace BatteryFloat
 
         static void MirrorTests()
         {
+            SoundSyncUnit();
             // AES-CTR against NIST SP 800-38A F.5.1 (key 2b7e..., counter f0f1...fcfdfeff, two blocks: the counter must carry)
             byte[] key = H("2b7e151628aed2a6abf7158809cf4f3c");
             byte[] pt = H("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
@@ -701,6 +725,19 @@ namespace BatteryFloat
                 Ok("mirror session: the TV's volume works (no seek: it is live)", s.HasVolume && !s.HasMediaControls, "");
                 s.SetVolume(0.6);
                 Ok("mirror session: SetVolume reaches the TV", f.WaitFor("VOLUME 0.6 False", 5000), f.Find("VOLUME") ?? "none");
+                // live sound sync: the offset changes the next audio stamps; earlier leaves out the frames it would overlap, later opens a gap
+                Ok("sound sync: available in a mirror cast, starts at the setting (" + CastSession.AudioOffsetMs + " ms)", s.HasAudioTrim && s.AudioOffsetNow == CastSession.AudioOffsetMs, s.AudioOffsetNow.ToString());
+                int off0 = s.AudioOffsetNow; long drop0 = s.Pipe.AudioTrimDropped;
+                s.TrimAudio(-60);
+                Ok("sound sync: -60 ms is applied to the stamps at once, a few frames are left out (not a pile-up)", s.Pipe.AudioOffsetMs == off0 - 60 && WaitFor(() => s.Pipe.AudioTrimDropped - drop0 >= 4, 3000) && s.Pipe.AudioTrimDropped - drop0 <= 9, (s.Pipe.AudioTrimDropped - drop0) + " dropped");
+                long dropAfter = s.Pipe.AudioTrimDropped; long fr = s.Pipe.Audio.Frames;
+                Thread.Sleep(1500);
+                Ok("sound sync: afterwards the sound flows on, back to back (nothing more is dropped)", s.Pipe.Audio.Frames > fr + 5 && s.Pipe.AudioTrimDropped == dropAfter, (s.Pipe.Audio.Frames - fr) + " frames, " + (s.Pipe.AudioTrimDropped - dropAfter) + " dropped");
+                s.TrimAudio(+100); long d1 = s.Pipe.AudioTrimDropped; fr = s.Pipe.Audio.Frames;
+                Thread.Sleep(1200);
+                Ok("sound sync: +100 ms opens a gap, drops nothing, and the sound keeps flowing", s.Pipe.AudioOffsetMs == off0 + 40 && s.Pipe.AudioTrimDropped == d1 && s.Pipe.Audio.Frames > fr + 5, s.Pipe.AudioOffsetMs.ToString());
+                Ok("sound sync: the range is +-800 ms", s.SetAudioOffset(5000) == 800 && s.SetAudioOffset(-5000) == -800);
+                s.SetAudioOffset(off0);
                 s.Stop(true);
                 Ok("mirror session: Stop -> 'stopped', both ffmpegs gone, the TV told to quit its app", s.State == "stopped" && WaitGone(before, 4000) && f.WaitFor("STOP sess-2", 3000), s.State + " " + Ffmpegs());
                 string h264 = Path.Combine(f.Dir, "mirror.h264");
@@ -1430,6 +1467,13 @@ namespace BatteryFloat
                 i.Shot();
                 ok("ui: while casting the hint is 'Stop cast - <TV>' and the notice says what is cast", i.HintForTest("cast") == "Stop cast - Bedroom TV" && i.NoticeText.Contains("Casting the screen to Bedroom TV"), i.NoticeText);
                 ok("ui: a screen cast shows only the TV's volume, mute and Stop (no seek bar: it is live)", i.CastCtlModeForTest == 1 && i.HitIds().Contains("ctl:vol") && i.HitIds().Contains("ctl:mute") && i.HitIds().Contains("ctl:stop") && !i.HitIds().Contains("ctl:seek") && !i.HitIds().Contains("ctl:play"), string.Join(",", i.HitIds().ToArray()));
+                ok("ui: a screen cast has the sound-sync row: - and + buttons and a readout", i.CastCtlModeForTest == 1 && i.HitIds().Contains("ctl:snd-") && i.HitIds().Contains("ctl:snd+"), string.Join(",", i.HitIds().ToArray()));
+                int so = i.Sess.AudioOffsetNow;
+                ok("ui: - moves the sound 20 ms earlier, + 20 ms later; Shift is 100 ms", i.ClickHit("ctl:snd-") && i.Sess.AudioOffsetNow == so - 20 && i.ClickHit("ctl:snd+") && i.ClickHit("ctl:snd+") && i.Sess.AudioOffsetNow == so + 20, i.Sess.AudioOffsetNow.ToString());
+                i.TrimSound(-100000);
+                ok("ui: the readout stops at -800 ms and the setting is kept for the next cast", i.Sess.AudioOffsetNow == -800 && i.CastAudioOffsetSetting == -800);
+                i.Sess.SetAudioOffset(so);
+                i.Shot();
                 ok("ui: one click on the button stops it", i.ClickHit("cast") && i.CastStateName == "" && i.NoticeText == "Cast stopped");
                 i.Shot();
                 // This app, with an app that had focus

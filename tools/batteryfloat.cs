@@ -3038,7 +3038,22 @@ namespace BatteryFloat
             return c.HasMediaControls ? 2 : (c.HasVolume ? 1 : 0);
         }
 
-        float CastCtlH() { return castCtlMode == 0 ? 0 : (6 + (castCtlMode == 2 ? CtlSeekH : 0) + CtlRowH + 4) * s; }
+        const float CtlTrimH = 32;
+        bool castCtlTrim;                     // the sound-sync row (a screen / window cast on the built-in Cast Streaming engine)
+        // one press of a sound-sync button: applied to the audio stamps at once, remembered in settings.ini (cast_audio_offset_ms) for the next cast
+        static int SoundStep { get { return (Control.ModifierKeys & Keys.Shift) != 0 ? 100 : 20; } }
+        internal void TrimSound(int deltaMs)
+        {
+            CastSession c = castSess;
+            if (c == null || !c.HasAudioTrim) return;
+            int v = c.TrimAudio(deltaMs);
+            if (cfg == null) cfg = new Settings();
+            cfg.CastAudioOffsetMs = v;
+            if (!full) try { cfg.Save(); } catch { }
+            Render();
+        }
+
+        float CastCtlH() { return castCtlMode == 0 ? 0 : (6 + (castCtlMode == 2 ? CtlSeekH : 0) + CtlRowH + (castCtlTrim ? CtlTrimH : 0) + 4) * s; }
 
         internal int CastCtlModeForTest { get { return castCtlMode; } }
 
@@ -3148,7 +3163,23 @@ namespace BatteryFloat
                 });
             DrawText(g, c.VolLevel < 0 ? "" : Math.Round((muted ? 0 : lvl) * 100) + "%", fDetail, cDetail, a, new RectangleF(vx1 + 8 * s, by, 44 * s, bh), near);
             DrawBtn(g, new RectangleF(right - 64 * s, by, 64 * s, bh), "Stop", "ctl:stop", "Stop the cast on " + castTvName, true, a, delegate { StopCast(); });
-            return y + (CtlRowH + 4) * s;
+            y += CtlRowH * s;
+            if (castCtlTrim)
+            {
+                // sound sync: the picture is the reference, the buttons move the sound against it from now on (the TV is not asked anything)
+                float ty = y + 2 * s, th = 26 * s;
+                int off = c.AudioOffsetNow;
+                DrawText(g, "Sound sync", fName, cText, a, new RectangleF(left, ty, 90 * s, th), near);
+                var minus = new RectangleF(left + 96 * s, ty, 40 * s, th);
+                var plus = new RectangleF(left + 96 * s + 40 * s + 148 * s, ty, 40 * s, th);
+                CtlButton(g, minus, "ctl:snd-", "Sound earlier by 20 ms (Shift: 100 ms) - press when the sound comes after the picture", a, delegate (Graphics gg, RectangleF r) { DrawText(gg, "-", fValue, cText, a, r, sfCenter); }, delegate { TrimSound(-SoundStep); });
+                CtlButton(g, plus, "ctl:snd+", "Sound later by 20 ms (Shift: 100 ms) - press when the sound comes before the picture", a, delegate (Graphics gg, RectangleF r) { DrawText(gg, "+", fValue, cText, a, r, sfCenter); }, delegate { TrimSound(SoundStep); });
+                string ro = off == 0 ? "sound in step" : "sound " + (off < 0 ? "-" : "+") + Math.Abs(off) + " ms";
+                DrawText(g, ro, fName, off == 0 ? cDetail : cBlue, a, new RectangleF(minus.Right, ty, plus.X - minus.Right, th), sfCenter);
+                DrawText(g, off < 0 ? "earlier than the picture" : (off > 0 ? "later than the picture" : "late? press -   early? press +"), fDetail, cDetail, a, new RectangleF(plus.Right + 10 * s, ty, right - plus.Right - 10 * s, th), near);
+                y += CtlTrimH * s;
+            }
+            return y + 4 * s;
         }
 
         float CastPanelH()
@@ -3443,6 +3474,7 @@ namespace BatteryFloat
             float inner = Math.Max(Math.Max(DevW(), CtlW()), Math.Max(ShelfW(), 380 * s));
             if (castPanel) inner = Math.Max(inner, CastMinW * s);
             castCtlMode = CastCtlModeNow();
+            castCtlTrim = castCtlMode == 1 && castSess != null && castSess.HasAudioTrim;
             if (castCtlMode != 0) inner = Math.Max(inner, 480 * s);
             We = PadX * s * 2 + inner;
             He = PadTop * s + (items.Count > 0 ? SegH * s : 0) + CtlH * s + CastPanelH() + CastCtlH() + (shelf.Count > 0 ? ShelfH * s : 0) + HintH * s + PadBottom * s;
@@ -3708,7 +3740,7 @@ namespace BatteryFloat
                     if (id != hoverId) { hoverId = id; Render(); }
                     if (castCtlMode != 0 || castState == "casting")
                     {
-                        if (CastCtlModeNow() != castCtlMode) { Relayout(); Render(); }
+                        if (CastCtlModeNow() != castCtlMode || (castCtlMode == 1 && castSess != null && castSess.HasAudioTrim != castCtlTrim)) { Relayout(); Render(); }
                         else if (castCtlMode == 2 && dragHit == null && now - lastCtlRender >= 500) { lastCtlRender = now; Render(); }   // the position moves
                     }
                 }
@@ -4060,6 +4092,7 @@ namespace BatteryFloat
         internal int TvCount { get { return castTvs.Count; } }
         internal Bitmap Shot() { open = true; prog = 1f; Relayout(); lock (hits) return RenderBitmap(); }
         internal bool ClickHit(string id) { Hit h; lock (hits) h = hits.FirstOrDefault(x => x.Id == id); if (h == null || h.Click == null) return false; h.Click(); return true; }
+        internal int CastAudioOffsetSetting { get { return cfg.CastAudioOffsetMs; } }
         internal CastSession Sess { get { return castSess; } }
         internal bool DragHit(string id, float frac, bool fin) { Hit h; lock (hits) h = hits.FirstOrDefault(x => x.Id == id); if (h == null || h.Drag == null) return false; h.Drag(frac, fin); return true; }
         internal List<string> HitIds() { lock (hits) return hits.Select(x => x.Id).ToList(); }
@@ -4153,7 +4186,10 @@ namespace BatteryFloat
             sw = Stopwatch.StartNew();
             while (isl.castState != "casting" && sw.ElapsedMilliseconds < 5000) Thread.Sleep(50);
             isl.Shot();
-            save("cast-9-screen-volume.png", "Casting the screen or an app: the TV's volume, mute and Stop");
+            save("cast-9-screen-volume.png", "Casting the screen or an app: the TV's volume, mute and Stop, and Sound sync (- when the sound is late, + when early)");
+            isl.ClickHit("ctl:snd-"); isl.ClickHit("ctl:snd-"); isl.ClickHit("ctl:snd-"); isl.ClickHit("ctl:snd-");
+            isl.Shot();
+            save("cast-10-sound-sync.png", "Sound sync after four presses of -: the sound is 80 ms earlier than the picture, kept for the next cast");
             isl.ClickHit("cast");
             isl.Shot();
             return 0;
@@ -6113,6 +6149,7 @@ namespace BatteryFloat
         public float Peak;          // loudest sample seen so far (the selftest uses it)
         public int FlaggedSilent, Packets;
         public string Error = "";
+        public string LatencyInfo = "";   // what the audio engine says about this capture's buffering (logged; the sender's stamps do not use it, see CsPipeline)
         volatile bool stop;
         Thread thread;
         readonly ManualResetEvent opened = new ManualResetEvent(false);
@@ -6209,6 +6246,13 @@ namespace BatteryFloat
                 cap = (IAudioCaptureClient)o;
                 hr = client.Start();
                 if (hr != 0) { Error = "loopback start failed (0x" + hr.ToString("x") + ")"; opened.Set(); return; }
+                try
+                {
+                    long lat = 0, defP = 0, minP = 0; uint bufFrames = 0;
+                    client.GetStreamLatency(out lat); client.GetDevicePeriod(out defP, out minP); client.GetBufferSize(out bufFrames);
+                    LatencyInfo = "stream latency " + (lat / 10000.0).ToString("0.0", CultureInfo.InvariantCulture) + " ms, device period " + (defP / 10000.0).ToString("0.0", CultureInfo.InvariantCulture) + " ms (min " + (minP / 10000.0).ToString("0.0", CultureInfo.InvariantCulture) + "), buffer " + bufFrames + " frames, polled every 5 ms";
+                }
+                catch { }
                 opened.Set();
                 int bpf = Channels * (Float ? 4 : 2);
                 var sw = Stopwatch.StartNew();
@@ -6779,7 +6823,25 @@ namespace BatteryFloat
         // lip-sync test sources (a flash and a beep generated at the same media time): both streams are stamped from ONE origin, so the stamps say
         // "simultaneous" and what the TV does with them can be judged by eye and ear
         public bool SyncStamps;
-        public int AudioOffsetMs;
+        public volatile int AudioOffsetMs;                 // live: CastSession.SetAudioOffset (the sound-sync buttons); added to the audio stamps
+        // libopus delays its output by its look-ahead (312 samples = 6.5 ms) and the Cast OFFER has no way to tell the receiver to skip it, so the
+        // receiver plays each Opus frame that much late: the audio stamps are moved earlier by it (measured with tools\lag_probe.py)
+        public static double OpusPreSkipSec = 0.0065;
+        double aPrevTs, aDur = 0.010; bool aPrevHave;
+        public long AudioTrimDropped;                      // Opus frames left out so that a move of the sound earlier does not overlap the frame before
+        // A change of the sound-sync offset moves the stamps of the NEXT frames: later opens a gap (silence) the size of the step, earlier would play
+        // frames on top of each other. So a frame whose stamp starts well before the end of the one sent before it is left out (the step's worth of
+        // audio, a few 10 ms frames), and everything after it is back-to-back again. Ordinary jitter (a few ms) is left alone.
+        public bool AudioOverlaps(double ts)
+        {
+            if (!aPrevHave) return false;
+            return ts < aPrevTs + aDur - 0.005;
+        }
+        public void AudioSent(double ts, double mediaStep)
+        {
+            if (mediaStep > 0.001 && mediaStep < 0.05 && mediaStep < aDur + 0.0005) aDur = mediaStep;
+            aPrevTs = ts; aPrevHave = true;
+        }
         double syncOrigin; bool syncHave;
         public double SyncSkew;
         readonly object syncLock = new object();
@@ -6795,7 +6857,7 @@ namespace BatteryFloat
             }
         }
         long vFrames;
-        uint aRtp0; bool aHave; double aFirstTs;
+        uint aRtp0, aPrevRts; bool aHave; double aFirstTs;
 
         void Log(Process p, bool video)
         {
@@ -6881,7 +6943,7 @@ namespace BatteryFloat
                         double ts = aClock.Map((uint)(rts - aRtp0) / 48000.0, arrival, AudioLagSec);
                         if (Environment.GetEnvironmentVariable("BF_AEXACT") == "1") { double med = (uint)(rts - aRtp0) / 48000.0; if (!Audio.Started && Ready && (Video.Started || AudioMode || VDelay > 0)) aFirstTs = ts - med; if (aFirstTs != 0) ts = aFirstTs + med; }
                         if (SyncStamps) ts = SyncTs((uint)(rts - aRtp0) / 48000.0, arrival);
-                        ts += (EnvI("BF_ASHIFT") + AudioOffsetMs) / 1000.0;
+                        ts += (EnvI("BF_ASHIFT") + AudioOffsetMs) / 1000.0 - OpusPreSkipSec;
                         AudioLagSeen = arrival - ts;
                         lock (AudioDbg) if (AudioDbg.Count < 4000) AudioDbg.Add(string.Format("#{0} arr {1:0.000} ts {2:0.000} len {3} ready {4}", AudioIn, arrival, ts, n, Ready));
                         if (!Ready || (!Video.Started && !AudioMode && VDelay <= 0)) continue;
@@ -6889,6 +6951,10 @@ namespace BatteryFloat
                         int hdr = 12 + (b[0] & 0x0F) * 4;
                         if ((b[0] & 0x10) != 0 && hdr + 4 <= n) hdr += 4 + 4 * ((b[hdr + 2] << 8) | b[hdr + 3]);
                         if (n <= hdr) continue;
+                        double step = aHave && aPrevRts != rts ? (uint)(rts - aPrevRts) / 48000.0 : 0;
+                        aPrevRts = rts;
+                        if (AudioOverlaps(ts)) { AudioTrimDropped++; continue; }
+                        AudioSent(ts, step);
                         var pl = new byte[n - hdr];
                         System.Buffer.BlockCopy(b, hdr, pl, 0, pl.Length);
                         Out.SendFrame(Audio, pl, pl.Length, true, ts);
@@ -7298,7 +7364,7 @@ namespace BatteryFloat
                 {
                     LoopbackAudio laf = la;
                     pipe.StartAudio(ff, delegate (int port) { return CastFfmpeg.BuildMirrorAudio(laf != null ? laf.Rate : 48000, laf != null ? laf.Channels : 2, laf == null || laf.Float, MirrorTestAudio, port); },
-                        la == null ? null : (Func<Stream, bool>)delegate (Stream st) { audio = laf; AudioIncluded = laf.Start(st); return AudioIncluded; });
+                        la == null ? null : (Func<Stream, bool>)delegate (Stream st) { audio = laf; AudioIncluded = laf.Start(st); if (laf.LatencyInfo.Length > 0) Log("AUDIO capture " + laf.LatencyInfo); return AudioIncluded; });
                     if (la == null) AudioIncluded = true;
                 }
                 Check();
@@ -7723,6 +7789,23 @@ namespace BatteryFloat
         public bool HasMediaControls { get { return State == "casting" && Target.File != null && (FileMode == "direct" || Demo) && mediaSessionId != 0 && (link != null || Demo); } }
         public bool HasVolume { get { return State == "casting" && (link != null || Demo) && chrome == null; } }
         public bool Paused { get { return PlayerState == "PAUSED"; } }
+
+        // the sound-sync trim: only the built-in Cast Streaming engine stamps the audio itself (the ffmpeg stream and Chrome do not)
+        public bool HasAudioTrim { get { return State == "casting" && Target.File == null && ((EngineUsed == "mirror" && Pipe != null && Pipe.Audio != null) || Demo); } }
+        public const int AudioOffsetRange = 800;
+        int demoOffset;
+        public int AudioOffsetNow { get { return Pipe != null ? Pipe.AudioOffsetMs : (Demo ? demoOffset : AudioOffsetMs); } }
+        // moves the sound against the picture from now on (negative = sound earlier); returns the value in force
+        public int SetAudioOffset(int ms)
+        {
+            ms = Math.Max(-AudioOffsetRange, Math.Min(AudioOffsetRange, ms));
+            AudioOffsetMs = ms; demoOffset = ms;
+            CsPipeline p = Pipe;
+            if (p != null) p.AudioOffsetMs = ms;
+            Log("CONTROL sound sync " + ms + " ms");
+            return ms;
+        }
+        public int TrimAudio(int deltaMs) { return SetAudioOffset(AudioOffsetNow + deltaMs); }
 
         static double Num(object o)
         {
