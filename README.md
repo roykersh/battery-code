@@ -102,6 +102,20 @@ cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
     to what it was, and hands the change to the TV: a volume key on the PC moves the TV's volume 2.5 times as much (down or up). A new default
     playback device (headphones plugged in) is muted too, and both are restored at the end (the note file lists every device and volume).
     Selftested on the real device (mute and volume changed "from another process", crash restore).
+  - *This app = the whole window, fitted.* The window's rectangle (DWM extended frame bounds: no invisible resize borders or shadow, physical
+    pixels like ddagrab) is clamped to its monitor and captured as that exact crop (checked pixel for pixel against a full-screen grab), scaled to
+    fit (never cropped, never stretched) into a fixed **1920x1080** canvas with black bars (before this build the canvas was the window's own
+    16:9 box, e.g. 1920x1078, and the capture was fixed at the moment you pressed it: a window that was moved, resized or went full screen
+    afterwards showed only part of itself, which looks like a zoom). The cast now **follows the window**: twice a second it re-reads the
+    rectangle, and once the window has stopped moving (a drag is not chased) the capture restarts on the new rectangle into the same canvas
+    (same stream and OFFER; a gap of about half a second, then a key frame). A minimized window keeps its last picture; a closed window ends
+    the cast ("The captured window closed."). The log has `FOLLOW window ... -> ...` lines. Tests: `window geometry` (10 window cases incl.
+    1280x720, 900x700, 600x900, maximized on a 125% display, off-screen, second monitor, run through the real ffmpeg filter chain) and `follow`.
+  - *TV delay:* `cast_delay_ms` in `settings.ini` (default 200, 50..1000) is the target delay of both streams (`targetDelay` in the OFFER), read
+    at every cast start (no widget restart); the cast log's first line shows it (`delay=`). Lower = less picture and sound delay, less
+    buffer against Wi-Fi jitter (late packets are dropped, the picture stutters). Untested on the TV below 200. The widget's own `settings.ini`
+    save now keeps the cast keys that differ from their default (`cast_engine`, `cast_mute_pc`, `cast_audio_offset_ms`, `cast_delay_ms`);
+    before, saving the file dropped them.
   - *Sound delay trim:* `cast_audio_offset_ms` (default 0, -1000..1000, milliseconds added to the audio stamps; negative = sound earlier)
     for a lip-sync that is off by a constant: calibrate with `tools	v_checks.cmd` (runs the same flash + beep at -150/-100/-50/0).
   - *Sound sync, live.* While a screen / window cast runs on the built-in engine the bar's card has a **Sound sync** row: **-** moves the

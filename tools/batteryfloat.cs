@@ -846,6 +846,7 @@ namespace BatteryFloat
         public bool Autostart = true, HideFullscreen = true;
         public bool Cast = true;   // cast=off in settings.ini hides the Cast button
         public int CastAudioOffsetMs = 0;   // cast_audio_offset_ms: added to the sound's time stamps in a screen / window cast (negative = sound earlier against the picture)
+        public int CastDelayMs = 200;       // cast_delay_ms: how long the TV holds each frame (its play-out delay and its buffer against Wi-Fi jitter); lower = less delay, less safety. 50..1000
         public bool CastMutePc = true;      // cast_mute_pc=off: the PC keeps playing its own sound during a screen / window cast
         public string CastEngine = "auto";   // cast_engine=stream: never use Chrome's mirroring, always the built-in ffmpeg stream
         // keep awake: the lid-close values saved before it was switched on, restored when it goes off (or on the next start)
@@ -879,6 +880,7 @@ namespace BatteryFloat
                     else if (k == "hidefullscreen") s.HideFullscreen = v != "0";
                     else if (k == "cast") s.Cast = !(v == "off" || v == "0" || v == "false" || v == "no");
                     else if (k == "cast_audio_offset_ms" && int.TryParse(v, out n)) s.CastAudioOffsetMs = Math.Max(-1000, Math.Min(1000, n));
+                    else if (k == "cast_delay_ms" && int.TryParse(v, out n)) s.CastDelayMs = Math.Max(50, Math.Min(1000, n));
                     else if (k == "cast_mute_pc") s.CastMutePc = !(v == "off" || v == "0" || v == "false" || v == "no");
                     else if (k == "cast_engine") s.CastEngine = v == "stream" || v == "ffmpeg" ? "stream" : v == "chrome" ? "chrome" : v == "mirror" ? "mirror" : "auto";
                     else if (k == "restore_pending") s.RestorePending = v == "1";
@@ -907,6 +909,11 @@ namespace BatteryFloat
                 sb.Append("lid_ac=").Append(LidAc).Append("\r\n");
                 sb.Append("lid_dc=").Append(LidDc).Append("\r\n");
                 sb.Append("account_order=").Append(AccountOrder).Append("\r\n");
+                // the cast keys are written only when they differ from the default, so a hand-edited value survives the widget saving the file
+                if (CastEngine != "auto") sb.Append("cast_engine=").Append(CastEngine).Append("\r\n");
+                if (!CastMutePc) sb.Append("cast_mute_pc=off\r\n");
+                if (CastAudioOffsetMs != 0) sb.Append("cast_audio_offset_ms=").Append(CastAudioOffsetMs).Append("\r\n");
+                if (CastDelayMs != 200) sb.Append("cast_delay_ms=").Append(CastDelayMs).Append("\r\n");
                 foreach (string f in Shelf) sb.Append("shelf=").Append(f).Append("\r\n");
                 File.WriteAllText(Path.Combine(Dir, "settings.ini.tmp"), sb.ToString());
                 if (File.Exists(FilePath)) File.Replace(Path.Combine(Dir, "settings.ini.tmp"), FilePath, null, true);
@@ -2142,7 +2149,7 @@ namespace BatteryFloat
         public Island(Settings cfg, bool pinned)
         {
             this.cfg = cfg;
-            if (cfg != null) { CastSession.Engine = cfg.CastEngine; CastSession.MutePc = cfg.CastMutePc; CastSession.AudioOffsetMs = cfg.CastAudioOffsetMs; }
+            if (cfg != null) { CastSession.Engine = cfg.CastEngine; CastSession.MutePc = cfg.CastMutePc; CastSession.AudioOffsetMs = cfg.CastAudioOffsetMs; CastSession.DefaultDelayMs = cfg.CastDelayMs; }
             this.pinned = pinned;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -3253,6 +3260,7 @@ namespace BatteryFloat
         {
             if (castSess != null) castSess.Stop(false);
             if (!CastLink.LoopbackOnly) CastSession.LogPath = Path.Combine(Settings.Dir, "cast-last.txt");   // the cast log: see CastSession.Log
+            if (!CastLink.LoopbackOnly) try { CastSession.DefaultDelayMs = Settings.Load().CastDelayMs; } catch { }   // cast_delay_ms: edit settings.ini, the next cast uses it
             var sess = new CastSession(tv, target);
             sess.OnState = delegate (CastSession x, string state, string msg) { Post(delegate { OnCastState(x, state, msg); }); };
             castSess = sess; castState = "connecting"; castTvName = tv.Name;
@@ -5236,6 +5244,24 @@ namespace BatteryFloat
             return t;
         }
 
+        public static bool Alive(IntPtr h) { return h != IntPtr.Zero && IsWindow(h); }
+        public static bool Minimized(IntPtr h) { return IsIconic(h); }
+
+        // the same area (to within a few pixels: a drag or a resize passes through many)
+        public static bool SameArea(CastTarget a, CastTarget b, int tol)
+        {
+            if (a == null || b == null || a.HasRect != b.HasRect) return false;
+            return a.Monitor == b.Monitor && Math.Abs(a.X - b.X) <= tol && Math.Abs(a.Y - b.Y) <= tol && Math.Abs(a.W - b.W) <= tol && Math.Abs(a.H - b.H) <= tol;
+        }
+
+        // where the window of this target is now (no process lookups: it runs twice a second)
+        public static CastTarget Refresh(CastTarget t)
+        {
+            RECT r;
+            if (!Bounds(t.Hwnd, out r)) return null;
+            return WindowTarget(t.Hwnd, t.Title, t.App, r, Monitors());
+        }
+
         public static CastTarget ForWindow(IntPtr h)
         {
             RECT r;
@@ -5554,6 +5580,19 @@ namespace BatteryFloat
         // -> Annex-B on stdout with an access-unit delimiter in front of every frame (CsAnnexB cuts the stream there).
         static int EvenInt(int v) { return Math.Max(16, v / 2 * 2); }
 
+        // The picture of a window on the TV: the WHOLE window, fitted (never cropped, never stretched) into a 1920x1080 canvas, black bars on
+        // the sides it does not fill. The canvas does not depend on the window, so the stream keeps its size when the window is resized or
+        // moved to another monitor and the capture can be restarted on the new rectangle without a new OFFER (see CastSession.Follow).
+        public const int CanvasW = 1920, CanvasH = 1080;
+        public static void WindowCanvas(int w, int h, out int ow, out int oh, out int cw, out int ch)
+        {
+            cw = CanvasW; ch = CanvasH;
+            if (w < 2) w = 2; if (h < 2) h = 2;
+            double f = Math.Min((double)CanvasW / w, (double)CanvasH / h);
+            ow = Math.Min(CanvasW, Math.Max(2, (int)Math.Round(w * f) / 2 * 2));
+            oh = Math.Min(CanvasH, Math.Max(2, (int)Math.Round(h * f) / 2 * 2));
+        }
+
         public static List<string> BuildMirrorVideo(CastTarget t, string kind, string testVideo, int fps, int kbps, int gop, out int outW, out int outH)
         {
             var a = new List<string> { "-hide_banner", "-loglevel", "warning", "-nostdin", "-fflags", "+nobuffer", "-flags", "+low_delay" };
@@ -5578,11 +5617,17 @@ namespace BatteryFloat
                 }
                 else { w = EvenInt(t.ScreenW > 0 ? t.ScreenW : 1920); h = EvenInt(t.ScreenH > 0 ? t.ScreenH : 1080); }
                 // the TV's display is a fixed 16:9 ("scaling":"sender" in its answer): the picture goes onto a 16:9 canvas, black bars where it is not
-                int cw = w, ch = h;
-                if (w * 9 > h * 16) ch = EvenInt((int)Math.Ceiling(w * 9 / 16.0)); else cw = EvenInt((int)Math.Ceiling(h * 16 / 9.0));
-                double f = Math.Min(1.0, Math.Min(1920.0 / cw, 1080.0 / ch));
-                int ow = f < 1.0 ? EvenInt((int)(w * f)) : w, oh = f < 1.0 ? EvenInt((int)(h * f)) : h;
-                if (f < 1.0) { cw = EvenInt((int)(cw * f)); ch = EvenInt((int)(ch * f)); }
+                int cw, ch, ow, oh;
+                bool win = !t.Screen && t.HasRect;
+                if (win) WindowCanvas(w, h, out ow, out oh, out cw, out ch);   // a window: always the same 1920x1080 canvas, the whole window fitted in it
+                else
+                {
+                    cw = w; ch = h;
+                    if (w * 9 > h * 16) ch = EvenInt((int)Math.Ceiling(w * 9 / 16.0)); else cw = EvenInt((int)Math.Ceiling(h * 16 / 9.0));
+                    double f = Math.Min(1.0, Math.Min(1920.0 / cw, 1080.0 / ch));
+                    ow = f < 1.0 ? EvenInt((int)(w * f)) : w; oh = f < 1.0 ? EvenInt((int)(h * f)) : h;
+                    if (f < 1.0) { cw = EvenInt((int)(cw * f)); ch = EvenInt((int)(ch * f)); }
+                }
                 bool scaled = ow != w || oh != h, padded = cw != ow || ch != oh;
                 string pad = padded ? ",pad=" + cw + ":" + ch + ":(ow-iw)/2:(oh-ih)/2:color=black" : "";
                 src = g;
@@ -7177,7 +7222,8 @@ namespace BatteryFloat
         Thread vthread, athread, vErr, aErr;
         volatile bool stop;
         public string LastError { get { lock (err) return string.Join(" | ", err.Skip(Math.Max(0, err.Count - 3)).ToArray()); } }
-        public bool VideoAlive { get { return VideoProc != null && !VideoProc.HasExited; } }
+        public bool VideoAlive { get { return vRestarting || (VideoProc != null && !VideoProc.HasExited); } }
+        volatile bool vRestarting; volatile int vGen;
 
         // Frames come out of ffmpeg at an exact rate (30 fps; 20 ms Opus packets) but reach us in bursts, so arrival times jitter by tens of
         // ms. The capture time of a frame is therefore NOT its arrival: it is `anchor + media time`, where the anchor is the smallest
@@ -7194,7 +7240,8 @@ namespace BatteryFloat
                 return anchor + media;
             }
         }
-        readonly Clock vClock = new Clock(), aClock = new Clock();
+        Clock vClock = new Clock();
+        readonly Clock aClock = new Clock();
         // lip-sync test sources (a flash and a beep generated at the same media time): both streams are stamped from ONE origin, so the stamps say
         // "simultaneous" and what the TV does with them can be judged by eye and ear
         public bool SyncStamps;
@@ -7261,13 +7308,34 @@ namespace BatteryFloat
             VideoProc = p;
             Log(p, true);
             var ann = new CsAnnexB();
-            ann.OnFrame = delegate (byte[] f, int n, bool key) { OnVideo(f, n, key); };
+            int gen = ++vGen;   // a frame still on its way out of an older capture (restarted by RestartVideo) is not sent
+            ann.OnFrame = delegate (byte[] f, int n, bool key) { if (gen == vGen) OnVideo(f, n, key); };
             vthread = new Thread(delegate ()
             {
                 var b = new byte[65536];
                 try { Stream o = p.StandardOutput.BaseStream; int n; while ((n = o.Read(b, 0, b.Length)) > 0) ann.Feed(b, n); } catch { }
             });
             vthread.IsBackground = true; vthread.Name = "cs-video"; vthread.Start();
+        }
+
+        // The captured window moved or was resized: the capture is started again on the new rectangle. The stream goes on (same SSRC, same
+        // canvas size); the new capture starts its own frame count and clock like the first one did, and its first picture is a key frame.
+        public long VideoRestarts;
+        public void RestartVideo(string ff, List<string> args)
+        {
+            vRestarting = true;
+            try
+            {
+                Process old = VideoProc;
+                vGen++;
+                if (old != null) { try { if (!old.HasExited) old.Kill(); } catch { } try { old.WaitForExit(1500); } catch { } }
+                Thread ot = vthread;
+                if (ot != null) { try { ot.Join(1000); } catch { } }
+                vClock = new Clock(); vFrames = 0; NeedKey = true;
+                StartVideo(ff, args);
+                VideoRestarts++;
+            }
+            finally { vRestarting = false; }
         }
 
         void OnVideo(byte[] f, int n, bool key)
@@ -7424,7 +7492,7 @@ namespace BatteryFloat
         public static bool Demo;                          // --cast-demo: no network, no ffmpeg
 
         public readonly CastTv Tv;
-        public readonly CastTarget Target;
+        public CastTarget Target;
         public Action<CastSession, string, string> OnState;   // (session, "connecting" | "casting" | "stopped" | "error", message) on worker threads
         public string State = "idle", Message = "", Variant = "", Url = "";
         public bool WantAudio = true, AudioIncluded;
@@ -7483,6 +7551,7 @@ namespace BatteryFloat
             catch { }
         }
         public static int AudioOffsetMs;                  // cast_audio_offset_ms
+        public static int DefaultDelayMs = 200;           // cast_delay_ms
         public static bool MutePc = true;                 // cast_mute_pc: the PC goes silent while a screen / window cast carries its sound to the TV
         static CastSession Current;
         static CastSession()
@@ -7571,7 +7640,7 @@ namespace BatteryFloat
         public const string MirrorAppId = "0F5096E8";     // Chrome Mirroring: the receiver app Chrome's Cast to the screen uses
         public const string NsWebrtc = "urn:x-cast:com.google.cast.webrtc";
         string launchApp = AppId;
-        public int TargetDelayMs = 200;                   // the receiver plays every frame this long after it was captured: the delay, and the buffer that keeps it steady
+        public int TargetDelayMs = DefaultDelayMs;                   // the receiver plays every frame this long after it was captured: the delay, and the buffer that keeps it steady
         // how closely the mirroring offer imitates Chrome's own (captured from its log): 0 = our first version, 1 = + the app launch Chrome sends and GET_CAPABILITIES,
         // 2 = + Chrome's offer fields (h264 profile string, frame rate, bit rate, target delay 200), 3 = + Chrome's audio (10 ms Opus VBR) and video level 4.0 / 5 Mbit
         public static int ChromeLike = EnvInt("BF_CL", 3);
@@ -7624,7 +7693,7 @@ namespace BatteryFloat
             startedAt = DateTime.UtcNow;
             Current = this;
             Log("START " + Tv.Name + " " + Tv.Host + ":" + (Port > 0 ? Port : Tv.Port) + " model=" + Tv.Model + "  target=" + (Target.File != null ? "file " + Target.File : Target.Screen ? "screen " + Target.ScreenW + "x" + Target.ScreenH : "window " + Target.Label + " " + Target.W + "x" + Target.H + " at " + Target.X + "," + Target.Y + " mon " + Target.Monitor)
-                + "  engine=" + Engine + " audio=" + WantAudio + " pid=" + Process.GetCurrentProcess().Id + " exe=" + Application.ExecutablePath + " ffmpeg=" + (Ffmpeg ?? CastFfmpeg.Find()) + " os=" + Environment.OSVersion.Version);
+                + "  engine=" + Engine + " delay=" + TargetDelayMs + "ms audio=" + WantAudio + " pid=" + Process.GetCurrentProcess().Id + " exe=" + Application.ExecutablePath + " ffmpeg=" + (Ffmpeg ?? CastFfmpeg.Find()) + " os=" + Environment.OSVersion.Version);
             thread = new Thread(Run);
             thread.IsBackground = true;
             thread.Name = "cast-session";
@@ -7764,6 +7833,40 @@ namespace BatteryFloat
 
         // ---- Cast Streaming: the protocol Chrome's mirroring speaks, sent by this widget itself (no Chrome). false = this TV / PC
         // cannot do it, the caller carries on with the next engine
+        // A window cast follows its window: it is looked at twice a second, and when it has moved or been resized (and stayed so for a moment,
+        // so a drag is not chased) the capture is restarted on the new rectangle, into the same 1920x1080 canvas. Closed: the cast ends.
+        // Minimized, or entirely off screen: the last picture stays. Returns the reason to stop the cast, or null.
+        public Func<CastTarget> FollowProbe;     // the selftest replaces it
+        public int FollowEveryMs = 500, FollowRestarts;
+        CastTarget followSeen; DateTime followLast = DateTime.MinValue;
+        string FollowWindow(string ff, string kind, CsPipeline pipe, int W, int H)
+        {
+            CastTarget t = Target;
+            if (t == null || t.Screen || t.File != null || t.Hwnd == IntPtr.Zero || !t.HasRect) return null;
+            if (FollowProbe == null && TestVideo != null) return null;
+            if (FollowProbe == null)
+            {
+                if (!CastWin.Alive(t.Hwnd)) return "The captured window closed.";
+                if (CastWin.Minimized(t.Hwnd)) return null;
+            }
+            CastTarget n;
+            try { n = FollowProbe != null ? FollowProbe() : CastWin.Refresh(t); } catch { return null; }
+            if (n == null) return "The captured window closed.";
+            if (!n.HasRect) return null;
+            if (CastWin.SameArea(t, n, 1)) { followSeen = null; return null; }
+            if (followSeen == null || !CastWin.SameArea(followSeen, n, 2)) { followSeen = n; return null; }   // wait until it has stopped moving
+            if ((DateTime.UtcNow - followLast).TotalMilliseconds < 1500) return null;
+            followSeen = null; followLast = DateTime.UtcNow;
+            int w2, h2;
+            List<string> va = CastFfmpeg.BuildMirrorVideo(n, kind, TestVideo, MirrorFps, MirrorKbps, MirrorGop, out w2, out h2);
+            if (w2 != W || h2 != H) { Log("FOLLOW: the new size would change the stream (" + w2 + "x" + h2 + " instead of " + W + "x" + H + "); kept as it was"); return null; }
+            Log("FOLLOW window " + t.W + "x" + t.H + " at " + t.X + "," + t.Y + " mon " + t.Monitor + " -> " + n.W + "x" + n.H + " at " + n.X + "," + n.Y + " mon " + n.Monitor);
+            pipe.RestartVideo(ff, va);
+            FollowRestarts++;
+            Target = n;
+            return null;
+        }
+
         bool RunMirror()
         {
             string ff = Ffmpeg ?? CastFfmpeg.Find();
@@ -7857,6 +7960,7 @@ namespace BatteryFloat
                 EngineUsed = "mirror";
                 Set("casting", "Casting to " + Tv.Name);
                 var tick = Stopwatch.StartNew();
+                var followTick = Stopwatch.StartNew();
                 var probe = Stopwatch.StartNew(); int probes = 0;
                 while (!stopping.WaitOne(250))
                 {
@@ -7868,6 +7972,12 @@ namespace BatteryFloat
                         if (probes == 3) try { link.Send(transportId, NsWebrtc, "{\"type\":\"GET_CAPABILITIES\",\"seqNum\":20}"); } catch { }
                     }
                     if (!AudioOnly && !pipe.VideoAlive) { Fail((Target.Screen ? "Screen capture stopped." : "The captured window closed.") + " " + pipe.LastError); return true; }
+                    if (!AudioOnly && followTick.ElapsedMilliseconds >= FollowEveryMs)
+                    {
+                        followTick.Restart();
+                        string fw2 = FollowWindow(ff, kind, pipe, W, H);
+                        if (fw2 != null) { Fail(fw2); return true; }
+                    }
                     if ((DateTime.UtcNow - snd.LastRx).TotalSeconds > 12) { Fail("The TV stopped answering the stream."); return true; }
                     if (tick.ElapsedMilliseconds >= 5000 && Trace != null) { tick.Restart(); Trace("STATS " + snd.Stats() + "vIn " + pipe.VideoIn + " aIn " + pipe.AudioIn + " drop " + pipe.Dropped + " vLag " + pipe.VideoLagSeen.ToString("0.000") + " aLag " + pipe.AudioLagSeen.ToString("0.000") + (audio != null ? " | capture " + AudioScope + ": " + audio.NonSilentFrames + " non-silent frames of " + audio.Frames + ", peak " + audio.Peak.ToString("0.0000", CultureInfo.InvariantCulture) : "")); }
                 }

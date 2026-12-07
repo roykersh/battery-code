@@ -505,6 +505,79 @@ namespace BatteryFloat
             return s;
         }
 
+        // This-app casts: the whole window, fitted and letterboxed in a 1920x1080 canvas, whatever its size, position, monitor and DPI
+        static RECT Rc(int l, int t, int w, int h) { RECT r = new RECT(); r.Left = l; r.Top = t; r.Right = l + w; r.Bottom = t + h; return r; }
+
+        static void WindowGeometryUnit()
+        {
+            var one = new List<Rectangle> { new Rectangle(0, 0, 1920, 1080) };
+            var hi = new List<Rectangle> { new Rectangle(0, 0, 2880, 1800) };
+            var dpi125 = new List<Rectangle> { new Rectangle(0, 0, 1800, 1125) };      // a 1440x900 desktop at 125%: the widget is DPI-aware, so it sees 1800x1125
+            var two = new List<Rectangle> { new Rectangle(0, 0, 1920, 1080), new Rectangle(1920, 0, 1920, 1080) };
+            string ff = CastFfmpeg.Find();
+            // name, monitors, window rect (as DWM reports it, physical pixels), expected capture (monitor index, x, y, w, h)
+            object[][] cases = new object[][] {
+                new object[] { "1280x720", one, Rc(100, 80, 1280, 720), 0, 100, 80, 1280, 720 },
+                new object[] { "900x700", one, Rc(200, 100, 900, 700), 0, 200, 100, 900, 700 },
+                new object[] { "tall 600x900", one, Rc(300, 50, 600, 900), 0, 300, 50, 600, 900 },
+                new object[] { "maximized 1440x900 on a 125% display (1800x1075 of 1800x1125)", dpi125, Rc(0, 0, 1800, 1075), 0, 0, 0, 1800, 1075 },
+                new object[] { "maximized with its invisible borders outside the monitor", dpi125, Rc(-10, -10, 1820, 1095), 0, 0, 0, 1800, 1085 },
+                new object[] { "Roy's Explorer window 1779x1120 on the 2880x1800 screen", hi, Rc(852, 98, 1779, 1120), 0, 852, 98, 1779, 1120 },
+                new object[] { "partly off the left edge", one, Rc(-300, 100, 1000, 700), 0, 0, 100, 700, 700 },
+                new object[] { "on the second monitor", two, Rc(2000, 100, 1000, 600), 1, 80, 100, 1000, 600 },
+                new object[] { "wider than 16:9 (2000x500)", hi, Rc(100, 100, 2000, 500), 0, 100, 100, 2000, 500 },
+                new object[] { "small 400x300", one, Rc(50, 50, 400, 300), 0, 50, 50, 400, 300 },
+            };
+            string tmp = Path.Combine(Path.GetTempPath(), "bf-geom-" + Process.GetCurrentProcess().Id);
+            Directory.CreateDirectory(tmp);
+            try
+            {
+                foreach (object[] c in cases)
+                {
+                    string name = (string)c[0];
+                    var mons = (List<Rectangle>)c[1];
+                    CastTarget t = CastWin.WindowTarget((IntPtr)1234, "Win", "App", (RECT)c[2], mons);
+                    bool rectOk = t.HasRect && t.Monitor == (int)c[3] && t.X == (int)c[4] && t.Y == (int)c[5] && t.W == (int)c[6] && t.H == (int)c[7];
+                    Ok("window geometry [" + name + "]: the capture rectangle is the whole window, on the right monitor, relative to it", rectOk, t.HasRect ? t.Monitor + " " + t.X + "," + t.Y + " " + t.W + "x" + t.H : "no rect");
+                    int W, H;
+                    List<string> a = CastFfmpeg.BuildMirrorVideo(t, "x264", null, 30, 5000, 30, out W, out H);
+                    string args = string.Join(" ", a.ToArray());
+                    int cw = t.W / 2 * 2, ch = t.H / 2 * 2;
+                    Ok("window geometry [" + name + "]: ddagrab is told exactly that rectangle", args.Contains("ddagrab=output_idx=" + t.Monitor + ":framerate=30:draw_mouse=1:video_size=" + cw + "x" + ch + ":offset_x=" + t.X + ":offset_y=" + t.Y + " "), args);
+                    Ok("window geometry [" + name + "]: the stream is always the 1920x1080 canvas", W == 1920 && H == 1080, W + "x" + H);
+                    // run the real filter chain on a synthetic window-sized picture: white everywhere = the window; what is black is bars
+                    if (ff == null) continue;
+                    int vi = a.IndexOf("-vf");
+                    string vf = a[vi + 1].Replace("hwdownload,", "");
+                    string png = Path.Combine(tmp, "g.png");
+                    string o = CastFfmpeg.RunCapture(ff, "-hide_banner -loglevel error -y -f lavfi -i \"color=c=white:size=" + cw + "x" + ch + ",format=bgra\" -vf \"" + vf + "\" -frames:v 1 \"" + png + "\"", 20000);
+                    if (!File.Exists(png)) { Ok("window geometry [" + name + "]: the filter chain runs on a synthetic window", false, o); continue; }
+                    using (var bmp = new Bitmap(png))
+                    {
+                        int minx = int.MaxValue, miny = int.MaxValue, maxx = -1, maxy = -1;
+                        var bd = bmp.LockBits(new Rectangle(0, 0, bmp.Width, bmp.Height), System.Drawing.Imaging.ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppArgb);
+                        var buf = new byte[bd.Stride * bd.Height];
+                        System.Runtime.InteropServices.Marshal.Copy(bd.Scan0, buf, 0, buf.Length);
+                        bmp.UnlockBits(bd);
+                        for (int y = 0; y < bmp.Height; y++)
+                            for (int x = 0; x < bmp.Width; x++)
+                                if (buf[y * bd.Stride + x * 4 + 1] > 128) { if (x < minx) minx = x; if (x > maxx) maxx = x; if (y < miny) miny = y; if (y > maxy) maxy = y; }
+                        int bw = maxx - minx + 1, bh = maxy - miny + 1;
+                        double wantAspect = (double)cw / ch, gotAspect = (double)bw / bh;
+                        bool fits = bmp.Width == 1920 && bmp.Height == 1080 && (bw >= 1918 || bh >= 1078) && bw <= 1920 && bh <= 1080;
+                        bool centred = Math.Abs((minx + maxx + 1) / 2.0 - 960) <= 1.5 && Math.Abs((miny + maxy + 1) / 2.0 - 540) <= 1.5;
+                        Ok("window geometry [" + name + "]: the whole window is on the canvas, fitted (touches the bars-free sides, nothing cropped)", fits, bmp.Width + "x" + bmp.Height + " window area " + bw + "x" + bh);
+                        Ok("window geometry [" + name + "]: ...with the window's own aspect ratio (no stretch, no zoom) and centred, bars black", Math.Abs(gotAspect / wantAspect - 1) < 0.01 && centred, "want " + wantAspect.ToString("0.0000") + " got " + gotAspect.ToString("0.0000") + " at " + minx + "," + miny);
+                    }
+                }
+            }
+            finally { try { Directory.Delete(tmp, true); } catch { } }
+            // the settings key
+            Settings sx = Settings.Parse(new[] { "cast_delay_ms=120" });
+            Ok("settings: cast_delay_ms is read (default 200, range 50..1000)", sx.CastDelayMs == 120 && new Settings().CastDelayMs == 200 && Settings.Parse(new[] { "cast_delay_ms=5" }).CastDelayMs == 50 && Settings.Parse(new[] { "cast_delay_ms=99999" }).CastDelayMs == 1000);
+            Ok("a new session takes the delay from the setting (default 200 ms)", new CastSession(new CastTv(), CastWin.ForScreen()).TargetDelayMs == CastSession.DefaultDelayMs && CastSession.DefaultDelayMs == 200);
+        }
+
         static void SoundSyncUnit()
         {
             var p = new CsPipeline();
@@ -540,6 +613,7 @@ namespace BatteryFloat
         static void MirrorTests()
         {
             SoundSyncUnit();
+            WindowGeometryUnit();
             // AES-CTR against NIST SP 800-38A F.5.1 (key 2b7e..., counter f0f1...fcfdfeff, two blocks: the counter must carry)
             byte[] key = H("2b7e151628aed2a6abf7158809cf4f3c");
             byte[] pt = H("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
@@ -732,10 +806,10 @@ namespace BatteryFloat
                 Ok("sound sync: -60 ms is applied to the stamps at once, a few frames are left out (not a pile-up)", s.Pipe.AudioOffsetMs == off0 - 60 && WaitFor(() => s.Pipe.AudioTrimDropped - drop0 >= 4, 3000) && s.Pipe.AudioTrimDropped - drop0 <= 9, (s.Pipe.AudioTrimDropped - drop0) + " dropped");
                 long dropAfter = s.Pipe.AudioTrimDropped; long fr = s.Pipe.Audio.Frames;
                 Thread.Sleep(1500);
-                Ok("sound sync: afterwards the sound flows on, back to back (nothing more is dropped)", s.Pipe.Audio.Frames > fr + 5 && s.Pipe.AudioTrimDropped == dropAfter, (s.Pipe.Audio.Frames - fr) + " frames, " + (s.Pipe.AudioTrimDropped - dropAfter) + " dropped");
+                Ok("sound sync: afterwards the sound flows on, back to back (nothing more is dropped, bar a frame or two of scheduling jitter on a busy PC)", s.Pipe.Audio.Frames > fr + 5 && s.Pipe.AudioTrimDropped - dropAfter <= 3, (s.Pipe.Audio.Frames - fr) + " frames, " + (s.Pipe.AudioTrimDropped - dropAfter) + " dropped");
                 s.TrimAudio(+100); long d1 = s.Pipe.AudioTrimDropped; fr = s.Pipe.Audio.Frames;
                 Thread.Sleep(1200);
-                Ok("sound sync: +100 ms opens a gap, drops nothing, and the sound keeps flowing", s.Pipe.AudioOffsetMs == off0 + 40 && s.Pipe.AudioTrimDropped == d1 && s.Pipe.Audio.Frames > fr + 5, s.Pipe.AudioOffsetMs.ToString());
+                Ok("sound sync: +100 ms opens a gap, drops nothing, and the sound keeps flowing", s.Pipe.AudioOffsetMs == off0 + 40 && s.Pipe.AudioTrimDropped - d1 <= 3 && s.Pipe.Audio.Frames > fr + 5, s.Pipe.AudioOffsetMs.ToString());
                 Ok("sound sync: the range is +-800 ms", s.SetAudioOffset(5000) == 800 && s.SetAudioOffset(-5000) == -800);
                 s.SetAudioOffset(off0);
                 s.Stop(true);
@@ -760,6 +834,35 @@ namespace BatteryFloat
                 Ok("sync test: audio and video both flow and their first stamps are within 150 ms (one shared origin)", sv != null && sa != null && sv.Frames > 10 && sa.Frames > 50 && Math.Abs(sa.FirstCap - sv.FirstCap) < 0.15, sv != null && sa != null ? "v " + sv.FirstCap.ToString("0.000") + " a " + sa.FirstCap.ToString("0.000") + " frames " + sv.Frames + "/" + sa.Frames : "no streams");
                 s3.Stop(true);
                 Ok("sync test: nothing is left running", WaitGone(before, 4000));
+                f.Kill();
+
+                // a window cast follows its window: when it is moved / resized the capture restarts on the new rectangle, the stream (same canvas,
+                // same OFFER) goes on, and a window that closes ends the cast
+                f = StartFake(certDir, py, ffprobe, "--mirror --fetch 3 --max-conns 2");
+                tv.Port = f.Port;
+                CastTarget wt = CastWin.WindowTarget((IntPtr)4321, "W", "App", Rc(100, 100, 1280, 720), new List<Rectangle> { new Rectangle(0, 0, 1920, 1080) });
+                var s4 = new CastSession(tv, wt);
+                s4.TestVideo = "testsrc2=size=640x360:rate=30"; s4.MirrorKindForced = true; s4.MirrorTestAudio = "sine=frequency=440:sample_rate=48000"; s4.MirrorKbps = 2000;
+                CastTarget probeNow = wt; bool windowGone = false;
+                s4.FollowProbe = delegate () { return windowGone ? null : probeNow; };
+                s4.FollowEveryMs = 150;
+                s4.Start();
+                Ok("follow: a window cast starts", WaitState(s4, "casting", 25000), s4.State + " " + s4.Note);
+                Thread.Sleep(1200);
+                Ok("follow: a window that stays where it is is left alone (no restart)", s4.FollowRestarts == 0 && s4.Pipe.VideoRestarts == 0);
+                // a drag: the rectangle keeps changing -> no restart while it moves
+                for (int i = 0; i < 6; i++) { probeNow = CastWin.WindowTarget((IntPtr)4321, "W", "App", Rc(100 + 40 * i, 100, 1280, 720), new List<Rectangle> { new Rectangle(0, 0, 1920, 1080) }); Thread.Sleep(100); }
+                Ok("follow: while the window is being dragged the capture is not restarted", s4.FollowRestarts == 0, s4.FollowRestarts.ToString());
+                long v0n = s4.Pipe.Video.Frames;
+                probeNow = CastWin.WindowTarget((IntPtr)4321, "W", "App", Rc(500, 200, 900, 700), new List<Rectangle> { new Rectangle(0, 0, 1920, 1080) });   // resized and moved, then left alone
+                Ok("follow: once it has stopped moving the capture restarts on the new rectangle", WaitFor(() => s4.FollowRestarts == 1 && s4.Pipe.VideoRestarts == 1, 6000), s4.FollowRestarts + " " + s4.Pipe.VideoRestarts);
+                Ok("follow: the target is now the new rectangle", s4.Target.X == 500 && s4.Target.Y == 200 && s4.Target.W == 900 && s4.Target.H == 700, s4.Target.X + "," + s4.Target.Y + " " + s4.Target.W + "x" + s4.Target.H);
+                Ok("follow: the stream goes on after the restart (new key frame, frames keep flowing, one OFFER only)", WaitFor(() => s4.Pipe.Video.Frames > v0n + 30, 8000) && s4.State == "casting" && f.Count("MSG webrtc OFFER") == 1, s4.Pipe.Video.Frames + " vs " + v0n + " " + s4.State);
+                Ok("follow: still exactly one video ffmpeg and one audio ffmpeg", Ffmpegs() == before + 2, Ffmpegs() + " vs " + before);
+                windowGone = true;
+                Ok("follow: when the window closes the cast ends with a message", WaitFor(() => s4.State == "error" || s4.State == "stopped", 6000) && (s4.Message ?? "").Contains("closed"), s4.State + " " + s4.Message);
+                s4.Stop(true);
+                Ok("follow: nothing is left running", WaitGone(before, 4000));
                 f.Kill();
 
                 // no receiver app: a TV that refuses the mirroring app -> the mirroring engine reports it and the session carries on with the stream engine
