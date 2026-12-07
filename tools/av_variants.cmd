@@ -10,10 +10,10 @@ cd /d "%~dp0.."
 set EXE=bin\batteryfloat.cast7.exe
 echo === RUN 1 of 3: LOW tone 440 Hz (12 s) ===
 cmd /c "set BF_CL=3&& set BF_TONE=440&& %EXE% --cast-test %TEMP%\av1.txt basement 12 mirror 200"
-timeout /t 6 /nobreak >nul
+ping -n 7 127.0.0.1 >nul
 echo === RUN 2 of 3: MID tone 660 Hz (12 s) ===
 cmd /c "set BF_CL=3&& set BF_TONE=660&& set BF_PDEXT=1&& %EXE% --cast-test %TEMP%\av2.txt basement 12 mirror 200"
-timeout /t 6 /nobreak >nul
+ping -n 7 127.0.0.1 >nul
 echo === RUN 3 of 3: HIGH tone 880 Hz (12 s) ===
 cmd /c "set BF_CL=3&& set BF_TONE=880&& set BF_RTPBASE=shared&& %EXE% --cast-test %TEMP%\av3.txt basement 12 mirror 200"
 echo === done ===

@@ -6373,6 +6373,23 @@ namespace BatteryFloat
             }
         }
         readonly Clock vClock = new Clock(), aClock = new Clock();
+        // lip-sync test sources (a flash and a beep generated at the same media time): both streams are stamped from ONE origin, so the stamps say
+        // "simultaneous" and what the TV does with them can be judged by eye and ear
+        public bool SyncStamps;
+        double syncOrigin; bool syncHave;
+        public double SyncSkew;
+        readonly object syncLock = new object();
+        double SyncTs(double media, double arrival)
+        {
+            lock (syncLock)
+            {
+                double cand = arrival - media;
+                if (!syncHave) { syncOrigin = cand; syncHave = true; }
+                else syncOrigin = Math.Min(syncOrigin + 0.00005, cand);
+                if (cand - syncOrigin > SyncSkew) SyncSkew = cand - syncOrigin;
+                return syncOrigin + media;
+            }
+        }
         long vFrames;
         uint aRtp0; bool aHave; double aFirstTs;
 
@@ -6418,6 +6435,7 @@ namespace BatteryFloat
             VideoIn++;
             if (VideoIn == 1 && Trace != null) Trace("first picture from ffmpeg after " + (long)((DateTime.UtcNow - Spawned).TotalMilliseconds) + " ms, key=" + key + ", " + n + " bytes");
             double ts = vClock.Map(vFrames++ / (double)Fps, arrival, VideoLagSec);
+            if (SyncStamps) ts = SyncTs(vFrames - 1 >= 0 ? (vFrames - 1) / (double)Fps : 0, arrival);
             VideoLagSeen = arrival - ts;
             if (!Ready) { NeedKey = true; return; }
             if (VDelay > 0 && Audio != null && (!Audio.Started || Out.Now - Audio.FirstSent < VDelay / 1000.0)) { NeedKey = true; return; }
@@ -6458,6 +6476,7 @@ namespace BatteryFloat
                         AudioIn++;
                         double ts = aClock.Map((uint)(rts - aRtp0) / 48000.0, arrival, AudioLagSec);
                         if (Environment.GetEnvironmentVariable("BF_AEXACT") == "1") { double med = (uint)(rts - aRtp0) / 48000.0; if (!Audio.Started && Ready && (Video.Started || AudioMode || VDelay > 0)) aFirstTs = ts - med; if (aFirstTs != 0) ts = aFirstTs + med; }
+                        if (SyncStamps) ts = SyncTs((uint)(rts - aRtp0) / 48000.0, arrival);
                         ts += EnvI("BF_ASHIFT") / 1000.0;
                         AudioLagSeen = arrival - ts;
                         lock (AudioDbg) if (AudioDbg.Count < 4000) AudioDbg.Add(string.Format("#{0} arr {1:0.000} ts {2:0.000} len {3} ready {4}", AudioIn, arrival, ts, n, Ready));
@@ -6592,6 +6611,7 @@ namespace BatteryFloat
         public CsPipeline Pipe;
         public CsSender Snd;
         public long FirstFrameMs;                         // from Start() to the first frame sent to the TV
+        public bool SyncStamps;                           // --cast-test mirror-sync: one stamp origin for both streams (see CsPipeline.SyncStamps)
         public string MirrorTestAudio;                    // --cast-test: a lavfi tone instead of the PC's sound
         readonly ManualResetEvent answered = new ManualResetEvent(false);
         string answerJson;
@@ -6796,7 +6816,7 @@ namespace BatteryFloat
                 snd.Trace = Trace;
                 if (Environment.GetEnvironmentVariable("BF_FBDBG") == "1") snd.FbDbg = new List<string>();
                 var pipe = new CsPipeline(); Pipe = pipe;
-                pipe.Out = snd; pipe.Trace = Trace; pipe.Fps = MirrorFps; pipe.AudioMode = AudioOnly;
+                pipe.Out = snd; pipe.Trace = Trace; pipe.Fps = MirrorFps; pipe.AudioMode = AudioOnly; pipe.SyncStamps = SyncStamps;
                 CsStream audioS = withAudio ? CsSender.NewStream("audio", Environment.GetEnvironmentVariable("BF_SWAPIDX") == "1" ? 1 : 0, true, 127, 48000) : null;
                 CsStream videoS = CsSender.NewStream("video", withAudio ? (Environment.GetEnvironmentVariable("BF_SWAPIDX") == "1" ? 0 : 1) : 0, false, 96, 90000);
                 pipe.Video = videoS; pipe.Audio = audioS;
@@ -7581,8 +7601,8 @@ namespace BatteryFloat
             {
                 Native.SetProcessDPIAware();   // physical pixel sizes for the screen, as the widget itself runs
                 string name = args[2].ToLowerInvariant();
-                int secs = Math.Max(3, Math.Min(60, int.Parse(args[3])));
-                bool mirror = args[4] == "mirror" || args[4] == "mirror-loop" || args[4] == "mirror-audio" || args[4] == "mirror-audio0", mscreen = args[4] == "mirror-screen" || args[4] == "mirror-screen-sine";
+                int secs = Math.Max(3, Math.Min(600, int.Parse(args[3])));
+                bool mirror = args[4] == "mirror" || args[4] == "mirror-sync" || args[4] == "mirror-loop" || args[4] == "mirror-audio" || args[4] == "mirror-audio0", mscreen = args[4] == "mirror-screen" || args[4] == "mirror-screen-sine" || args[4] == "mirror-win";
                 if (mirror || mscreen) CastSession.Engine = "mirror";
                 if (args[4] == "clock") CastSession.Engine = "chrome";
                 bool live = args[4] == "live" || mirror, clock = args[4] == "clock";
@@ -7610,16 +7630,31 @@ namespace BatteryFloat
                     Thread.Sleep(3500);
                     tgt = new CastTarget(); tgt.Screen = false; tgt.Title = "cast clock test"; tgt.App = "Chrome";
                 }
+                else if (args[4] == "mirror-win")
+                {
+                    // "This app": the first usable window whose title contains BF_WINTITLE (a window the user opened; nothing is opened here)
+                    string wt = (Environment.GetEnvironmentVariable("BF_WINTITLE") ?? "").ToLowerInvariant();
+                    var ws = wt.Length == 0 ? null : CastWin.List(Process.GetCurrentProcess().Id).FirstOrDefault(x => x.Title.ToLowerInvariant().Contains(wt));
+                    if (ws == null) { L("no window with BF_WINTITLE=" + wt); File.WriteAllText(args[1], log.ToString(), new UTF8Encoding(true)); return 2; }
+                    L("window: " + ws.Title + " (" + ws.App + ")");
+                    tgt = CastWin.ForWindow(ws.Hwnd);
+                }
                 else tgt = live || mscreen ? CastWin.ForScreen() : CastTarget.ForFile(file);
                 CastSession s = new CastSession(tv, tgt), s2 = null;
                 s2 = s;
                 if (clock) s.ChromeSource = "cast clock test";
                 if (live) s.TestVideo = mirror ? "testsrc2=size=1280x720:rate=30" : "testsrc=size=1280x720:rate=30";
+                if (args[4] == "mirror-sync")
+                {
+                    // a white flash for 3 frames at the start of every second, a 50 ms 1 kHz beep (pitch: BF_TONE) at the same media time
+                    s.SyncStamps = true;
+                    s.TestVideo = "nullsrc=size=1280x720:rate=30,geq=lum='if(lt(mod(T,1),0.09),235,16)':cb=128:cr=128";
+                }
                 if (args[4] == "mirror-loop") s.ForceLoopback = true;
                 if (args[4] == "mirror-audio") { s.AudioOnly = true; s.AudioApp = true; }
                 if (args[4] == "mirror-audio0") s.AudioOnly = true;
                 if (args[4] == "mirror-screen-sine") s.MirrorTestAudio = "sine=frequency=440:sample_rate=48000";
-                if (mirror) { s.MirrorKindForced = true; if (!s.ForceLoopback) s.MirrorTestAudio = "sine=frequency=" + (Environment.GetEnvironmentVariable("BF_TONE") ?? "440") + ":sample_rate=48000"; if (args.Length > 5) s.TargetDelayMs = int.Parse(args[5]); }
+                if (mirror) { s.MirrorKindForced = true; if (args[4] == "mirror-sync") s.MirrorTestAudio = "aevalsrc='if(lt(mod(t,1),0.05),0.8*sin(2*PI*" + (Environment.GetEnvironmentVariable("BF_TONE") ?? "1000") + "*t),0)':s=48000:c=stereo"; else if (!s.ForceLoopback) s.MirrorTestAudio = "sine=frequency=" + (Environment.GetEnvironmentVariable("BF_TONE") ?? "440") + ":sample_rate=48000"; if (args.Length > 5) s.TargetDelayMs = int.Parse(args[5]); }
                 if (mscreen && args.Length > 5) s.TargetDelayMs = int.Parse(args[5]);
                 s.OnState = delegate (CastSession x, string st, string m) { L("STATE " + st + "  " + m); };
                 s.Trace = delegate (string j)
@@ -7650,6 +7685,7 @@ namespace BatteryFloat
                 if (s.Pipe != null) L("ffmpeg stderr: " + s.Pipe.LastError);
                 if (s.Snd != null) lock (s.Snd.RtcpSeen) if (s.Snd.ClockOffs.Count > 0) L("TV clock minus ours (ms): n=" + s.Snd.ClockOffs.Count + " min=" + (s.Snd.ClockOffs.Min() * 1000).ToString("0") + " max=" + (s.Snd.ClockOffs.Max() * 1000).ToString("0") + " first=" + (s.Snd.ClockOffs[0] * 1000).ToString("0"));
                 if (s.Snd != null) L("last audio feedback " + s.Snd.LastAudioFb);
+                if (s.Pipe != null && s.Pipe.SyncStamps) L("sync stamps: later stream arrived up to " + (s.Pipe.SyncSkew * 1000).ToString("0") + " ms behind the shared origin; audio shift " + (Environment.GetEnvironmentVariable("BF_ASHIFT") ?? "0") + " ms");
                 if (s.Snd != null && s.Snd.FbDbg != null) lock (s.Snd.FbDbg) { string last = ""; int cnt = 0; foreach (string fl in s.Snd.FbDbg) { string[] kp = fl.Split('	'); if (kp[1] == last) { cnt++; continue; } if (cnt > 0) L("   ... x" + cnt); L("FB " + kp[0]); last = kp[1]; cnt = 0; } if (cnt > 0) L("   ... x" + cnt); }
                 if (s.Snd != null) lock (s.Snd.FrameDbg) for (int di = 120; di < Math.Min(140, s.Snd.FrameDbg.Count); di++) L("FR " + s.Snd.FrameDbg[di]);
                 if (s.Http != null) lock (s.Http.Log) foreach (string h in s.Http.Log.Take(25)) L("HTTP " + h);

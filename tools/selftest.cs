@@ -688,6 +688,23 @@ namespace BatteryFloat
                 Ok("mirror session: what the receiver decrypted is a valid H.264 stream (640x360, many frames)", probe.StartsWith("h264,640,360,") && int.Parse(probe.Split(',')[3]) > 60, probe);
                 f.Kill();
 
+                // the lip-sync test sources (flash + beep, one stamp origin): accepted by ffmpeg, both streams flow, and both streams' first stamps agree
+                f = StartFake(certDir, py, ffprobe, "--mirror --fetch 3 --max-conns 2");
+                tv.Port = f.Port;
+                var s3 = new CastSession(tv, CastWin.ForScreen());
+                s3.SyncStamps = true; s3.MirrorKindForced = true; s3.MirrorKbps = 2000;
+                s3.TestVideo = "nullsrc=size=640x360:rate=30,geq=lum='if(lt(mod(T,1),0.09),235,16)':cb=128:cr=128";
+                s3.MirrorTestAudio = "aevalsrc='if(lt(mod(t,1),0.05),0.8*sin(2*PI*1000*t),0)':s=48000:c=stereo";
+                s3.Start();
+                bool c3 = WaitState(s3, "casting", 25000);
+                Ok("sync test: the flash/beep sources cast through the mirror engine", c3 && s3.EngineUsed == "mirror", s3.State + " " + s3.EngineUsed + " " + s3.Note);
+                Thread.Sleep(1500);
+                CsStream sv = s3.Snd != null ? s3.Snd.Streams.FirstOrDefault(x => x.Name == "video") : null, sa = s3.Snd != null ? s3.Snd.Streams.FirstOrDefault(x => x.Name == "audio") : null;
+                Ok("sync test: audio and video both flow and their first stamps are within 150 ms (one shared origin)", sv != null && sa != null && sv.Frames > 10 && sa.Frames > 50 && Math.Abs(sa.FirstCap - sv.FirstCap) < 0.15, sv != null && sa != null ? "v " + sv.FirstCap.ToString("0.000") + " a " + sa.FirstCap.ToString("0.000") + " frames " + sv.Frames + "/" + sa.Frames : "no streams");
+                s3.Stop(true);
+                Ok("sync test: nothing is left running", WaitGone(before, 4000));
+                f.Kill();
+
                 // no receiver app: a TV that refuses the mirroring app -> the mirroring engine reports it and the session carries on with the stream engine
                 f = StartFake(certDir, py, ffprobe, "--fetch 3 --max-conns 2");   // no --mirror: LAUNCH 0F5096E8 is answered with NOT_FOUND
                 tv.Port = f.Port;
