@@ -97,6 +97,11 @@ cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
     widget or of `--cast-test`, which restores a note left by a process that died. A PC that was already muted is left alone. File
     casts and idle never touch the mute. If per-process loopback is unavailable the whole device loopback is used and the PC is
     **not** muted (it cannot be, that capture goes silent with it). `cast_mute_pc=off` in `settings.ini` keeps the PC's sound on.
+    **Kept muted during the cast:** Windows' volume keys and slider clear the mute, so while the cast runs one guard thread (it exists only
+    for the cast) listens to the endpoint's change notifications and puts the mute back at once (13 ms measured), puts the PC's volume back
+    to what it was, and hands the change to the TV: a volume key on the PC moves the TV's volume 2.5 times as much (down or up). A new default
+    playback device (headphones plugged in) is muted too, and both are restored at the end (the note file lists every device and volume).
+    Selftested on the real device (mute and volume changed "from another process", crash restore).
   - *Sound delay trim:* `cast_audio_offset_ms` (default 0, -1000..1000, milliseconds added to the audio stamps; negative = sound earlier)
     for a lip-sync that is off by a constant: calibrate with `tools	v_checks.cmd` (runs the same flash + beep at -150/-100/-50/0).
   - *Sound sync, live.* While a screen / window cast runs on the built-in engine the bar's card has a **Sound sync** row: **-** moves the
@@ -113,8 +118,15 @@ cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
     output device's buffer, which would make the sound EARLY on the TV, not late). Fixed: libopus' look-ahead (312 samples = 6.5 ms), which the
     OFFER cannot tell the receiver to skip, is taken off the audio stamps. The cast log (`AUDIO capture ...`) lists the loopback's
     reported stream latency and device period for the real device.
+  - *This app's sound:* the window's process is resolved first (`AudioTarget.Resolve`): a Store / UWP window (owner ApplicationFrameHost.exe, e.g.
+    Movies & TV `Video.UI.exe`) is captured through its CoreWindow child's process, a window owned by a child process goes up to the top
+    process of the same program, and the other processes of the same package (helpers outside the tree) are logged. The capture takes that
+    process and its children. If it hears only silence for 3 s while the rest of the PC is playing, the capture switches (without a gap) to
+    the sound of the whole PC except the widget, and the notice says *(sound of the whole PC)*. The log has the window, its owner, the
+    resolution, the capture and its non-silent frame count. Unit-tested with made-up process tables (Chrome child, reused pid, Store frame,
+    packaged WinUI app with a helper) and live with a real other process playing a quiet tone while the PC was muted.
   - *Cast log:* every widget cast (never the tests) writes `%LOCALAPPDATA%\BatteryFloat\cast-last.txt` while it starts and runs
-    (overwritten by the next cast, 300 KB at most): the TV, the target, the engine, the ffmpeg command lines, the TV's messages, the state
+    (the last five casts are kept: `cast-last.txt` newest, then `cast-last-1.txt` .. `cast-last-4.txt`; 300 KB at most each): the TV, the target, the engine, the ffmpeg command lines, the TV's messages, the state
     changes and why it ended. A closed link says how long after the offer and what the capture was doing ("...before any picture was sent
     (it had sent nothing back)"), so a failure can be read afterwards.
   - *Start:* about 1.4 to 2.8 s to the first picture on the TV with the encoder cached; the very first cast after an install
@@ -148,7 +160,14 @@ cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
   for a file). A **file** the TV plays itself: a seek bar with the elapsed and total time (click or drag to jump, it follows the TV's own
   status), **-10 s**, **play / pause**, **+10 s**, the TV's **volume** slider with **mute**, and **Stop**. A **converted** file or a
   **screen / window** cast is live, so it has no seek bar: only the TV's volume, mute and Stop (the volume works on the native Cast
-  Streaming and the ffmpeg stream, not through the Chrome engine). The widget asks the TV for its status every 3 s, only while a file
+  Streaming and the ffmpeg stream, not through the Chrome engine). **A file the widget converts has the same controls**: a file the TV
+  cannot play itself is planned by `CastFile.Plan`: *direct* (the TV plays it), *remux* (H.264 8 bit up to level 4.2 / 1920x1088, any container and
+  sound, e.g. an mkv with AC3 or DTS: the picture is **copied**, only the sound becomes stereo AAC; no quality loss, starts at once, little CPU,
+  a failure falls back to the re-encode) or *convert* (the picture is re-encoded). Subtitle streams are not carried. Pause is the TV's own and
+  ffmpeg is suspended meanwhile (nothing is made or buffered); a pause longer than 25 s is resumed by restarting the stream at the same place
+  (the TV's connection may have timed out); a jump (seek bar, -10 s / +10 s) restarts ffmpeg with `-ss` at the new place (the key frame before it
+  when the picture is copied) and loads the stream again, usually well under 2 s; presses made meanwhile collapse into the last one. The position
+  is the widget's own clock (start place + time played), the length comes from ffprobe. The widget asks the TV for its status every 3 s, only while a file
   is cast (a screen cast asks once); the position between answers is counted locally. The commands are the Cast media protocol
   (PAUSE, PLAY, SEEK to an absolute time) and the receiver's SET_VOLUME; `cast_fake_receiver.py` answers them for the tests
   (`--duration`), and `batteryfloat.exe --cast-demo <folder>` draws the card (cast-7 .. cast-9). Not done: a Space-bar shortcut

@@ -927,6 +927,55 @@ namespace BatteryFloat
                 Ok("controls: after Stop the controls are inert and the poller has ended (no more messages to the TV)", !s.HasMediaControls && !s.HasVolume && f.Count("CTRL PAUSE") == pauses && f.Count("MSG media GET_STATUS") <= polls + 0, s.State + " " + polls + " -> " + f.Count("MSG media GET_STATUS"));
                 f.Kill();
 
+                // 6a3. a file whose sound the TV cannot play (AC3 in an mkv): remuxed (picture copied, sound AAC), with the full controls
+                string mkv = Path.Combine(mdir, "movie.mkv");
+                if (MakeMedia(ffmpeg, "-f lavfi -i testsrc2=size=320x180:rate=25 -f lavfi -i sine=frequency=440:sample_rate=48000 -t 90 -c:v libx264 -g 25 -pix_fmt yuv420p -c:a ac3 -ac 6 -shortest \"" + mkv + "\""))
+                {
+                    string why2; CastFile.Info inf;
+                    string pl = CastFile.Plan(mkv, ffmpeg, out why2, out inf);
+                    Ok("remux: an mkv with H.264 + AC3 is planned as 'remux' (picture copied), the mp4 as 'direct', the mpeg4 avi as 'convert'", pl == "remux" && CastFile.Plan(mp4, ffmpeg, out why2, out inf) == "direct" && CastFile.Plan(avi, ffmpeg, out why2, out inf) == "convert", pl + " " + why2);
+                    f = StartFake(certDir, py, ffprobe, "--fetch 40 --duration 90");
+                    s = NewFileSession(f, mkv, ffmpeg);
+                    s.ForcePlan = "remux";
+                    s.Start();
+                    Ok("remux: the file reaches 'casting' and says the sound was converted", WaitState(s, "casting", 30000) && s.FileMode == "convert" && s.FileCopy && s.Message.Contains("sound converted"), s.State + " " + s.Message + " " + s.FileMode);
+                    Ok("remux: ffmpeg copies the picture (-c:v copy, no x264) and converts the sound to AAC stereo", s.FileFfArgs.Contains("-c:v copy") && !s.FileFfArgs.Contains("libx264") && s.FileFfArgs.Contains("-c:a aac") && s.FileFfArgs.Contains("-ac 2"), s.FileFfArgs);
+                    Ok("remux: the TV got a live stream LOAD at /cast.mp4", f.WaitFor("LIVE video/mp4", 5000));
+                    Ok("remux: the card has its controls and the length (~90 s) from ffprobe", s.HasMediaControls && Math.Abs(s.MediaDuration - 90) < 2, s.MediaDuration + " " + s.HasMediaControls);
+                    Thread.Sleep(2500);
+                    double p1 = s.Position();
+                    Ok("remux: the position runs from 0 on our own clock (" + p1.ToString("0.0") + " s after ~2.5 s)", p1 > 1.0 && p1 < 6.0, p1.ToString());
+                    // seek: ffmpeg restarts at the new place, the TV loads the stream again
+                    var swk = Stopwatch.StartNew();
+                    s.Seek(45);
+                    Ok("remux: Seek(45) shows the new place at once", Math.Abs(s.Position() - 45) < 1.0, s.Position().ToString());
+                    bool back = WaitFor(() => s.Restarts == 1 && !s.FfSuspended && f.Count("LOAD http") >= 2, 8000);
+                    Ok("remux: ...restarts ffmpeg with -ss 45, loads the stream again, within 4 s (" + swk.ElapsedMilliseconds + " ms)", back && s.FileFfArgs.Contains("-ss 45") && swk.ElapsedMilliseconds < 4000, s.FileFfArgs + " restarts=" + s.Restarts);
+                    Thread.Sleep(1800);
+                    double p2 = s.Position();
+                    Ok("remux: after the seek the bar stays there and moves on (" + p2.ToString("0.0") + " s), it does not jump back", p2 > 45.5 && p2 < 52, p2.ToString());
+                    // pause: the TV pauses and ffmpeg waits (nothing piles up); resume carries on without a restart
+                    s.Pause();
+                    Ok("remux: Pause reaches the TV and ffmpeg is suspended", f.WaitFor("CTRL PAUSE", 4000) && s.FfSuspended && s.Paused);
+                    double pp1 = s.Position(); Thread.Sleep(2500);
+                    Ok("remux: while paused the position holds still", Math.Abs(s.Position() - pp1) < 0.05, pp1 + " " + s.Position());
+                    s.Play();
+                    Ok("remux: Resume (short pause) sends PLAY, runs ffmpeg again, no restart", f.WaitFor("CTRL PLAY", 4000) && !s.FfSuspended && s.Restarts == 1 && WaitFor(() => s.Position() > pp1 + 1.0, 4000), "restarts " + s.Restarts + " pos " + s.Position());
+                    // a long pause: resume restarts the stream at the same place
+                    s.LongPauseSec = 2;
+                    s.Pause(); double pp2 = s.Position(); Thread.Sleep(3300); s.Play();
+                    Ok("remux: resume after a long pause restarts the stream at the same place", WaitFor(() => s.Restarts == 2, 8000) && Math.Abs(Double.Parse(System.Text.RegularExpressions.Regex.Match(s.FileFfArgs, @"-ss ([\d.]+)").Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture) - pp2) < 1.5, s.FileFfArgs + " pp2=" + pp2);
+                    // quick presses of +10 s collapse into one restart
+                    int r0 = s.Restarts; double at = s.Position();
+                    s.SeekBy(10); s.SeekBy(10); s.SeekBy(10);
+                    Ok("remux: three quick +10 s presses show +30 s at once and restart at most twice", Math.Abs(s.Position() - (at + 30)) < 1.5 && WaitFor(() => !s.FfSuspended && s.Restarts >= r0 + 1 && s.Restarts <= r0 + 2 && s.State == "casting", 10000), "restarts " + (s.Restarts - r0) + " pos " + s.Position() + " from " + at);
+                    Thread.Sleep(1500);
+                    Ok("remux: ...and the cast is still playing after all that", s.State == "casting" && Ffmpegs() > before);
+                    s.Stop(true);
+                    Ok("remux: Stop leaves no ffmpeg", WaitGone(before, 4000));
+                    f.Kill();
+                }
+
                 // 6b. the TV turns the file down: converted on the fly, same session
                 f = StartFake(certDir, py, ffprobe, "--reject-buffered --fetch 4");
                 s = NewFileSession(f, mp4, ffmpeg);

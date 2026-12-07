@@ -4174,7 +4174,7 @@ namespace BatteryFloat
             var sw = Stopwatch.StartNew();
             while (isl.castState != "casting" && sw.ElapsedMilliseconds < 5000) Thread.Sleep(50);
             isl.Shot();
-            save("cast-7-casting.png", "Casting a file: seek bar, -10 s / play-pause / +10 s, the TV's volume and Stop appear under the buttons");
+            save("cast-7-casting.png", "Casting a file (played by the TV, or converted/remuxed by the widget: the same card): seek bar, -10 s / play-pause / +10 s, the TV's volume and Stop");
             isl.ClickHit("ctl:play");
             isl.Shot();
             save("cast-8-paused.png", "Paused from the bar (the same button resumes)");
@@ -5369,6 +5369,8 @@ namespace BatteryFloat
         public string Encoder = "libx264";
         public int AudioRate, AudioCh = 2;      // AudioRate > 0: raw PCM on stdin
         public bool AudioFloat = true;
+        public double StartSec;                 // a file: start this many seconds in (a seek of a converted file restarts ffmpeg here)
+        public bool CopyVideo;                  // a file: the picture is copied as it is (H.264 the TV can play), only the sound is converted
         public string TestVideo, TestAudio;     // selftest: lavfi sources instead of the screen / the loopback
     }
 
@@ -5479,8 +5481,20 @@ namespace BatteryFloat
         // to real time (-re) so the TV is not flooded
         public static List<string> BuildFileArgs(string path, FfOpts o)
         {
-            var a = new List<string> { "-hide_banner", "-loglevel", "warning", "-nostats", "-nostdin", "-re", "-i", path, "-map", "0:v:0", "-map", "0:a:0?",
-                "-vf", "scale=w=" + o.MaxW + ":h=" + o.MaxH + ":force_original_aspect_ratio=decrease:force_divisible_by=2,format=" + (o.Encoder == "libx264" ? "yuv420p" : "nv12") };
+            string ss = o.StartSec > 0.01 ? o.StartSec.ToString("0.###", CultureInfo.InvariantCulture) : null;
+            if (o.CopyVideo)
+            {
+                // the picture is copied (no quality loss, almost no CPU, starts at once); the sound becomes stereo AAC; a seek starts at the key frame before it
+                var c = new List<string> { "-hide_banner", "-loglevel", "warning", "-nostats", "-nostdin" };
+                if (ss != null) { c.Add("-ss"); c.Add(ss); }
+                c.AddRange(new[] { "-re", "-i", path, "-map", "0:v:0", "-map", "0:a:0?", "-sn", "-dn", "-c:v", "copy", "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000",
+                    "-avoid_negative_ts", "make_zero", "-flush_packets", "1", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1" });
+                return c;
+            }
+            var a = new List<string> { "-hide_banner", "-loglevel", "warning", "-nostats", "-nostdin" };
+            if (ss != null) { a.Add("-ss"); a.Add(ss); }
+            a.AddRange(new[] { "-re", "-i", path, "-map", "0:v:0", "-map", "0:a:0?",
+                "-vf", "scale=w=" + o.MaxW + ":h=" + o.MaxH + ":force_original_aspect_ratio=decrease:force_divisible_by=2,format=" + (o.Encoder == "libx264" ? "yuv420p" : "nv12") });
             if (o.Encoder == "libx264") a.AddRange(new[] { "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", "10M", "-bufsize", "20M", "-profile:v", "high" });
             else { a.AddRange(new[] { "-c:v", o.Encoder, "-b:v", "8000k" }); }
             a.AddRange(new[] { "-force_key_frames", "expr:gte(t,n_forced*2)", "-sc_threshold", "0" });
@@ -5678,6 +5692,54 @@ namespace BatteryFloat
                 return v.Length == 0 ? "" : v + "/" + (a.Length == 0 ? "none" : a);
             }
             catch { return ""; }
+        }
+
+        public sealed class Info { public string V = "", A = "", VProfile = "", PixFmt = ""; public int VLevel, W, H, Channels; public double Duration; }
+
+        // one ffprobe: codecs, the video's profile / level / pixel format / size, the sound's channels and the length (null = cannot tell)
+        public static Info Probe(string path, string ffmpeg)
+        {
+            string fp = Ffprobe(ffmpeg);
+            if (fp == null) return null;
+            try
+            {
+                string o = CastFfmpeg.RunCapture(fp, "-v error -show_entries stream=codec_name,codec_type,profile,level,pix_fmt,width,height,channels:format=duration -of json " + CastFfmpeg.Quote(path), 20000);
+                var d = new JavaScriptSerializer().DeserializeObject(o) as Dictionary<string, object>;
+                if (d == null) return null;
+                var info = new Info();
+                object arr;
+                if (d.TryGetValue("streams", out arr) && arr is System.Collections.IEnumerable)
+                    foreach (object x in (System.Collections.IEnumerable)arr)
+                    {
+                        var sd = x as Dictionary<string, object>;
+                        string type = Sx(sd, "codec_type");
+                        if (type == "video" && info.V.Length == 0 && Sx(sd, "codec_name") != "mjpeg" && Sx(sd, "codec_name") != "png")
+                        {
+                            info.V = Sx(sd, "codec_name"); info.VProfile = Sx(sd, "profile"); info.PixFmt = Sx(sd, "pix_fmt");
+                            int.TryParse(Sx(sd, "level"), out info.VLevel); int.TryParse(Sx(sd, "width"), out info.W); int.TryParse(Sx(sd, "height"), out info.H);
+                        }
+                        else if (type == "audio" && info.A.Length == 0) { info.A = Sx(sd, "codec_name"); int.TryParse(Sx(sd, "channels"), out info.Channels); }
+                    }
+                object fmt;
+                if (d.TryGetValue("format", out fmt) && fmt is Dictionary<string, object>) double.TryParse(Sx((Dictionary<string, object>)fmt, "duration"), NumberStyles.Float, CultureInfo.InvariantCulture, out info.Duration);
+                return info.V.Length == 0 ? null : info;
+            }
+            catch { return null; }
+        }
+        static string Sx(Dictionary<string, object> d, string k) { object v; return d != null && d.TryGetValue(k, out v) && v != null ? v.ToString() : ""; }
+
+        // what to do with a file: "direct" (the TV plays the file itself), "remux" (H.264 the TV can play: the picture is copied, the sound
+        // converted to AAC; fast, no quality loss) or "convert" (the picture is re-encoded)
+        public static string Plan(string path, string ffmpeg, out string why, out Info info)
+        {
+            info = Probe(path, ffmpeg);
+            if (DirectOk(path, ffmpeg, out why)) return "direct";
+            if (info == null) return "convert";
+            bool h264 = info.V == "h264" && !info.PixFmt.Contains("10") && !info.PixFmt.Contains("422") && !info.PixFmt.Contains("444")
+                && (info.VLevel == 0 || info.VLevel <= 42) && info.W <= 1920 && info.H <= 1088
+                && (info.VProfile.Length == 0 || info.VProfile.StartsWith("High", StringComparison.OrdinalIgnoreCase) && !info.VProfile.Contains("10") && !info.VProfile.Contains("4:") || info.VProfile.StartsWith("Main") || info.VProfile.StartsWith("Baseline") || info.VProfile.StartsWith("Constrained"));
+            if (h264) { why += " (the picture is H.264 the TV can play: only the sound is converted)"; return "remux"; }
+            return "convert";
         }
 
         public static bool DirectOk(string path, string ffmpeg, out string why)
@@ -5944,6 +6006,7 @@ namespace BatteryFloat
             if (method == "HEAD") { Note(ip, method, path, 200); Write(s, Headers); return; }
             StreamHub h = hub;
             if (!h.WaitInit(10000)) { Note(ip, method, path, 503); Write(s, "HTTP/1.0 503 Service Unavailable\r\nConnection: close\r\n\r\n"); return; }
+            c.SendTimeout = 300000;   // a paused TV stops reading for a while: the connection waits for it (the session restarts the stream after a long pause)
             HubClient cl = h.AddClient();
             if (cl == null) { Note(ip, method, path, 503); Write(s, "HTTP/1.0 503 Service Unavailable\r\nConnection: close\r\n\r\n"); return; }
             Note(ip, method, path, 200);
@@ -7855,7 +7918,7 @@ namespace BatteryFloat
         // Formats a Cast receiver cannot play go through ffmpeg as a live stream instead; so does a file the TV turns down.
         public string FileMode = "";                      // "direct" | "convert" once decided
         public string FileWhy = "";
-        public bool ForceConvert;                         // the tests
+        public bool ForceConvert;                         // the tests (the picture is re-encoded)
 
         void RunFile()
         {
@@ -7865,8 +7928,13 @@ namespace BatteryFloat
             string ext = Path.GetExtension(file).ToLowerInvariant();
             string why = "forced";
             bool direct = false;
-            if (!ForceConvert) direct = CastFile.DirectOk(file, ff, out why);
-            FileWhy = why;
+            string plan = "convert";
+            CastFile.Info finfo = null;
+            if (ForcePlan != null) { plan = ForcePlan; finfo = CastFile.Probe(file, ff); }
+            else if (!ForceConvert) plan = CastFile.Plan(file, ff, out why, out finfo);
+            direct = plan == "direct";
+            FileWhy = why; FilePlan = plan;
+            if (finfo != null) FileDuration = finfo.Duration;
             if (!direct && ff == null)
                 throw new CastError("The TV can't play " + ext + " files (" + why + ") as they are, and converting them needs ffmpeg: winget install Gyan.FFmpeg");
             Check();
@@ -7916,25 +7984,111 @@ namespace BatteryFloat
                 Http.FilePath = null;
                 mediaPlayed = false; failText = null; mediaOk.Reset();
             }
-            // convert: ffmpeg paces the file in real time into the live stream; the TV sees a live feed, so it cannot seek, but there is no delay to speak of
+            // convert: ffmpeg paces the file in real time into the live stream. "remux" (the picture is H.264 the TV can play) copies the picture and
+            // converts only the sound: no quality loss, starts at once. Pause is the TV's own; a jump (seek) restarts ffmpeg at the new place and
+            // loads the stream again (RestartFileAt), so the card has the same controls as a file the TV plays itself.
             FileMode = "convert";
-            string enc = TestVideo != null || ForceConvert && Ffmpeg != null ? "libx264" : CastFfmpeg.PickEncoder(ff);
-            var opts = new FfOpts();
-            opts.Encoder = enc;
-            StartCapture(ff, opts);
-            Check();
-            Url = "http://" + ip + ":" + Http.Port + StreamPath;
-            int before = Http.Gets;
-            mediaOk.Reset(); failText = null; loadSent = true;
-            link.Send(transportId, CastLink.NsMedia, LoadJson(true, "video/mp4"));
-            if (!WaitFor(mediaOk, 25000)) throw new CastError(failText ?? ("The TV didn't start the stream." + FirewallHint()));
-            var fw2 = Stopwatch.StartNew();
-            while (Http.Gets <= before && fw2.ElapsedMilliseconds < FetchWaitMs) { Check(); stopping.WaitOne(100); }
-            if (Http.Gets <= before) throw new CastError("The TV couldn't reach this PC." + FirewallHint());
-            Check();
-            Set("casting", "Playing " + Target.Label + " on " + Tv.Name + " (converted)");
+            bool copy = plan == "remux";
+            for (int attempt = 0; ; attempt++)
+            {
+                var opts = new FfOpts();
+                opts.CopyVideo = copy;
+                opts.Encoder = copy ? "libx264" : (TestVideo != null || ForceConvert && Ffmpeg != null ? "libx264" : CastFfmpeg.PickEncoder(ff));
+                FileOpts = opts; FileFfmpeg = ff; FileCopy = copy;
+                try
+                {
+                    StartCapture(ff, opts);
+                    Check();
+                    Url = "http://" + ip + ":" + Http.Port + StreamPath;
+                    int before = Http.Gets;
+                    mediaOk.Reset(); failText = null; loadSent = true;
+                    link.Send(transportId, CastLink.NsMedia, LoadJson(true, "video/mp4"));
+                    if (!WaitFor(mediaOk, 25000)) throw new CastError(failText ?? ("The TV didn't start the stream." + FirewallHint()));
+                    var fw2 = Stopwatch.StartNew();
+                    while (Http.Gets <= before && fw2.ElapsedMilliseconds < FetchWaitMs) { Check(); stopping.WaitOne(100); }
+                    if (Http.Gets <= before) throw new CastError("The TV couldn't reach this PC." + FirewallHint());
+                    Check();
+                    lock (mediaLk) { PosBase = 0; MediaTime = 0; mediaStamp = clockMs.ElapsedMilliseconds; PlayerState = "PLAYING"; if (FileDuration > 0) MediaDuration = FileDuration; }
+                    break;
+                }
+                catch (CastError ex)
+                {
+                    // copying the picture was not accepted (ffmpeg or the TV): once more with the picture re-encoded
+                    if (!copy || attempt > 0) throw;
+                    Log("REMUX failed (" + ex.Message + "): converting the picture instead");
+                    copy = false; KillProc(); try { Hub.Close(); } catch { }
+                    Hub = new StreamHub(); Http.SetHub(Hub); mediaPlayed = false; failText = null; mediaOk.Reset();
+                    FilePlan = "convert";
+                }
+            }
+            Set("casting", "Playing " + Target.Label + " on " + Tv.Name + (FileCopy ? " (sound converted)" : " (converted)"));
             Watch();
         }
+
+        // ---- a converted file: jumping around and pausing (the TV sees a live stream, so ffmpeg is restarted at the new place)
+        public string FilePlan = "", ForcePlan; public bool FileCopy; public double FileDuration, PosBase; public string FileFfArgs = "";
+        public int LongPauseSec = 25;                    // paused longer than this: resume = restart the stream at the same place (the TV's connection may have timed out)
+        public int Restarts;
+        public bool FfSuspended { get { return ffSuspended; } }
+        FfOpts FileOpts; string FileFfmpeg;
+        volatile bool restarting; bool restartBusy, ffSuspended; double seekTarget = -1; DateTime pausedAt;
+        string tvState = ""; long tvStateAt;
+        bool IsConv { get { return Target.File != null && FileMode == "convert"; } }
+
+        [DllImport("ntdll.dll")] static extern int NtSuspendProcess(IntPtr h);
+        [DllImport("ntdll.dll")] static extern int NtResumeProcess(IntPtr h);
+        void SuspendFfmpeg(bool on)
+        {
+            Process p = Proc;
+            if (p == null || ffSuspended == on) return;
+            try { if (!p.HasExited) { if (on) NtSuspendProcess(p.Handle); else NtResumeProcess(p.Handle); } } catch { }
+            ffSuspended = on;
+            Log("FILE ffmpeg " + (on ? "paused with the TV (no more picture is made)" : "running again"));
+        }
+
+        // jump to sec seconds in a converted file: ffmpeg restarts there, the TV loads the stream again; calls made meanwhile collapse into the last one
+        void RestartFileAt(double sec)
+        {
+            lock (mediaLk)
+            {
+                sec = Math.Max(0, FileDuration > 1 ? Math.Min(FileDuration - 1, sec) : sec);
+                seekTarget = sec; PosBase = sec; MediaTime = 0; mediaStamp = clockMs.ElapsedMilliseconds; PlayerState = "BUFFERING";   // the card shows the new place at once
+                if (restartBusy) return;
+                restartBusy = true;
+            }
+            var t = new Thread(RestartLoop); t.IsBackground = true; t.Name = "cast-seek"; t.Start();
+        }
+
+        void RestartLoop()
+        {
+            try
+            {
+                while (true)
+                {
+                    double sec;
+                    lock (mediaLk) { if (seekTarget < 0) { restartBusy = false; return; } sec = seekTarget; seekTarget = -1; }
+                    var sw = Stopwatch.StartNew();
+                    restarting = true; restartUntil = DateTime.UtcNow.AddSeconds(25);
+                    Log("SEEK restarting the stream at " + sec.ToString("0.0", CultureInfo.InvariantCulture) + " s");
+                    ffSuspended = false;
+                    KillProc();
+                    try { if (Hub != null) Hub.Close(); } catch { }
+                    Hub = new StreamHub(); Http.SetHub(Hub);
+                    FileOpts.StartSec = sec;
+                    StartCapture(FileFfmpeg, FileOpts);
+                    Check();
+                    mediaPlayed = false; mediaOk.Reset(); failText = null;
+                    link.Send(transportId, CastLink.NsMedia, LoadJson(true, "video/mp4"));
+                    WaitFor(mediaOk, 12000);
+                    restarting = false; Restarts++;
+                    lock (mediaLk) { PlayerState = "PLAYING"; mediaStamp = clockMs.ElapsedMilliseconds; }
+                    Log("SEEK stream is playing again after " + sw.ElapsedMilliseconds + " ms");
+                }
+            }
+            catch (Cancelled) { }
+            catch (Exception ex) { lock (mediaLk) restartBusy = false; restarting = false; if (!stopping.WaitOne(0)) Fail("Couldn't jump to that place in the file. " + ex.Message); }
+        }
+        DateTime restartUntil = DateTime.MinValue;
 
         void DemoRun()
         {
@@ -8002,6 +8156,7 @@ namespace BatteryFloat
                 lock (errTail) errTail.Clear();
                 Process p = Process.Start(psi);
                 Proc = p;
+                if (Target.File != null) { FileFfArgs = psi.Arguments; Log("FILE ffmpeg " + psi.Arguments); }
                 InJob = CastJob.Assign(p);
                 Variant = variant;
                 StreamHub hub = Hub;
@@ -8132,6 +8287,7 @@ namespace BatteryFloat
                             string ps = S(sd, "playerState"), why = S(sd, "idleReason");
                             UpdateMedia(sd);
                             if (ps == "PLAYING" || ps == "BUFFERING") { mediaPlayed = true; mediaOk.Set(); }
+                            else if (ps == "IDLE" && restarting) { }   // the old stream going away while the new one loads
                             else if (ps == "IDLE" && why == "ERROR") { if (State == "casting") End("The TV couldn't keep playing the stream."); else { failText = "The TV couldn't play the stream." + FirewallHint(); mediaOk.Set(); } }
                             else if (ps == "IDLE" && mediaPlayed && (why == "CANCELLED" || why == "INTERRUPTED" || why == "FINISHED")) End("The cast ended on the TV.");
                         }
@@ -8164,7 +8320,7 @@ namespace BatteryFloat
         readonly object mediaLk = new object();
         bool pollStarted;
 
-        public bool HasMediaControls { get { return State == "casting" && Target.File != null && (FileMode == "direct" || Demo) && mediaSessionId != 0 && (link != null || Demo); } }
+        public bool HasMediaControls { get { return State == "casting" && Target.File != null && (FileMode == "direct" || (FileMode == "convert" && FileDuration > 1) || Demo) && mediaSessionId != 0 && (link != null || Demo); } }
         public bool HasVolume { get { return State == "casting" && (link != null || Demo) && chrome == null; } }
         public bool Paused { get { return PlayerState == "PAUSED"; } }
 
@@ -8195,7 +8351,7 @@ namespace BatteryFloat
         {
             lock (mediaLk)
             {
-                double t = MediaTime;
+                double t = MediaTime + (IsConv ? PosBase : 0);
                 if (PlayerState == "PLAYING") t += (clockMs.ElapsedMilliseconds - mediaStamp) / 1000.0;
                 if (MediaDuration > 0 && t > MediaDuration) t = MediaDuration;
                 return t < 0 ? 0 : t;
@@ -8210,9 +8366,16 @@ namespace BatteryFloat
                 object v;
                 if (sd.TryGetValue("mediaSessionId", out v)) { int id = (int)Num(v); if (id != 0) mediaSessionId = id; }
                 string ps = S(sd, "playerState");
-                if (ps != null) PlayerState = ps;
-                if (sd.TryGetValue("currentTime", out v)) { MediaTime = Num(v); mediaStamp = clockMs.ElapsedMilliseconds; }
-                if (sd.TryGetValue("media", out v) && v is Dictionary<string, object>)
+                if (ps != null) { tvState = ps; tvStateAt = clockMs.ElapsedMilliseconds; }
+                bool conv = IsConv;
+                if (ps != null)
+                {
+                    // a converted file is a live stream to the TV: its clock says nothing about the file, ours does (PosBase + time played)
+                    if (conv && ps == "PLAYING" && PlayerState != "PLAYING") mediaStamp = clockMs.ElapsedMilliseconds;
+                    if (!(conv && ps == "IDLE")) PlayerState = ps;
+                }
+                if (!conv && sd.TryGetValue("currentTime", out v)) { MediaTime = Num(v); mediaStamp = clockMs.ElapsedMilliseconds; }
+                if (!conv && sd.TryGetValue("media", out v) && v is Dictionary<string, object>)
                 {
                     object du;
                     if (((Dictionary<string, object>)v).TryGetValue("duration", out du) && Num(du) > 0) MediaDuration = Num(du);
@@ -8256,14 +8419,41 @@ namespace BatteryFloat
         {
             lock (mediaLk)
             {
-                double now = Position();
-                MediaTime = to.HasValue ? to.Value : now; mediaStamp = clockMs.ElapsedMilliseconds;
+                double now = Position(), bas = IsConv ? PosBase : 0;
+                MediaTime = (to.HasValue ? to.Value : now) - bas; mediaStamp = clockMs.ElapsedMilliseconds;
                 if (state != null) PlayerState = state;
             }
         }
 
-        public void Pause() { if (!HasMediaControls) return; Optimistic("PAUSED", null); MediaCmd("PAUSE", ""); }
-        public void Play() { if (!HasMediaControls) return; Optimistic("PLAYING", null); MediaCmd("PLAY", ""); }
+        public void Pause()
+        {
+            if (!HasMediaControls) return;
+            Optimistic("PAUSED", null); MediaCmd("PAUSE", "");
+            if (IsConv) { pausedAt = DateTime.UtcNow; SuspendFfmpeg(true); }   // nothing is made (or buffered) while the TV waits
+        }
+        public void Play()
+        {
+            if (!HasMediaControls) return;
+            if (IsConv && (DateTime.UtcNow - pausedAt).TotalSeconds > LongPauseSec && Paused)
+            {
+                // a long pause: the TV's connection to the stream may be gone, so start a fresh one at the same place
+                Log("FILE resumed after " + (long)(DateTime.UtcNow - pausedAt).TotalSeconds + " s: restarting the stream at the same place");
+                RestartFileAt(Position()); return;
+            }
+            if (IsConv) SuspendFfmpeg(false);
+            Optimistic("PLAYING", null); MediaCmd("PLAY", "");
+            if (IsConv)
+            {
+                // the TV did not start playing again within a few seconds: load the stream again at this place
+                long at = clockMs.ElapsedMilliseconds;
+                var w = new Thread(delegate ()
+                {
+                    if (stopping.WaitOne(5000) || restarting) return;
+                    if (tvStateAt <= at || tvState != "PLAYING") { Log("FILE the TV did not resume (" + tvState + "): restarting the stream"); RestartFileAt(Position()); }
+                });
+                w.IsBackground = true; w.Name = "cast-resume-watch"; w.Start();
+            }
+        }
         // the PC's volume keys / slider while the PC is muted for this cast: the laptop's volume is put back and the change goes to the TV instead
         void ForeignVolume(float delta)
         {
@@ -8279,6 +8469,7 @@ namespace BatteryFloat
             if (!HasMediaControls) return;
             double max = MediaDuration > 1 ? MediaDuration - 0.5 : double.MaxValue;
             sec = Math.Max(0, Math.Min(max, sec));
+            if (IsConv) { RestartFileAt(sec); return; }
             Optimistic(null, sec);
             MediaCmd("SEEK", ",\"currentTime\":" + sec.ToString("0.###", CultureInfo.InvariantCulture));
         }
