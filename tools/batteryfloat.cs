@@ -5235,7 +5235,7 @@ namespace BatteryFloat
             var a = new List<string> { "-hide_banner", "-loglevel", "warning", "-fflags", "+nobuffer", "-flags", "+low_delay", "-probesize", "32", "-analyzeduration", "0" };
             if (testAudio != null) a.AddRange(new[] { "-re", "-f", "lavfi", "-i", testAudio });
             else a.AddRange(new[] { "-f", isFloat ? "f32le" : "s16le", "-ar", rate.ToString(), "-ac", channels.ToString(), "-i", "pipe:0" });
-            a.AddRange(new[] { "-af", "aresample=48000", "-ac", "2", "-c:a", "libopus", "-b:a", "128k", "-application", "lowdelay", "-frame_duration", "20", "-vbr", "off",
+            a.AddRange(new[] { "-af", "aresample=48000", "-ac", "2", "-c:a", "libopus", "-b:a", Environment.GetEnvironmentVariable("BF_ABR") ?? "128k", "-application", "lowdelay", "-frame_duration", Environment.GetEnvironmentVariable("BF_AFD") ?? "20", "-vbr", "off",
                 "-flush_packets", "1", "-f", "rtp", "-rtpflags", "skip_rtcp", "-payload_type", "97", "rtp://127.0.0.1:" + port });
             return a;
         }
@@ -6028,6 +6028,10 @@ namespace BatteryFloat
         IPEndPoint dest;
         readonly Stopwatch clock = Stopwatch.StartNew();
         double ntpAtZero;
+        static readonly int PaceN = int.TryParse(Environment.GetEnvironmentVariable("BF_PACEN"), out PaceNv) && PaceNv > 0 ? PaceNv : 8;
+        static int PaceNv;
+        static readonly double PaceSec = double.TryParse(Environment.GetEnvironmentVariable("BF_PACEMS"), out PaceMsv) && PaceMsv > 0 ? PaceMsv / 1000.0 : 0.00025;
+        static double PaceMsv;
         Thread srThread, rxThread;
         static readonly Random rnd = new Random();
 
@@ -6112,34 +6116,38 @@ namespace BatteryFloat
                 {
                     Raw(pk[i]);
                     s.Packets++; s.Octets += pk[i].Length - HeaderSize;
-                    if (n > 24 && i % 8 == 7)   // pacing: about 8 packets (11 kB) per 0.25 ms = 350 Mbit/s at most, spread large frames out
+                    if (n > 24 && i % PaceN == PaceN - 1)   // pacing: about 8 packets (11 kB) per 0.25 ms = 350 Mbit/s at most, spread large frames out
                     {
-                        long until = t0 + (long)((i + 1) / 8 * 0.00025 * Stopwatch.Frequency);
+                        long until = t0 + (long)((i + 1) / PaceN * PaceSec * Stopwatch.Frequency);
                         while (Stopwatch.GetTimestamp() < until) Thread.SpinWait(50);
                     }
                 }
             }
         }
 
+        int srMs;
         void SrLoop()
         {
             while (!Dead)
             {
-                Thread.Sleep(500);
+                int ms = int.TryParse(Environment.GetEnvironmentVariable("BF_SRMS"), out srMs) ? srMs : 500;
+                Thread.Sleep(ms <= 0 ? 500 : ms);
+                if (ms < 0) continue;
                 try { SendReports(); } catch { }
             }
         }
 
-        public void SendReports()
+        public void SendReports() { SendReports(false); }
+        public void SendReports(bool early)
         {
             foreach (CsStream s in Streams)
             {
-                if (s.Packets == 0 && Environment.GetEnvironmentVariable("BF_SR0") != "1") continue;   // like libcast: a stream's first report follows its first frame
+                if (s.Packets == 0 && !early && Environment.GetEnvironmentVariable("BF_SR0") != "1") continue;   // like libcast: a stream's first report follows its first frame
                 double now = Now;
                 var p = new byte[28];
                 p[0] = 0x80; p[1] = 200; p[2] = 0; p[3] = 6;
                 Put32(p, 4, s.Ssrc);
-                double ntp = ntpAtZero + now;
+                double ntp = ntpAtZero + now + (UseShift ? NtpShift : 0);
                 uint sec = (uint)Math.Floor(ntp);
                 uint frac = (uint)((ntp - Math.Floor(ntp)) * 4294967296.0);
                 Put32(p, 8, sec); Put32(p, 12, frac);
@@ -6195,8 +6203,40 @@ namespace BatteryFloat
                 }
                 else if (pt == 206 && sub == 15 && plen >= 16) Feedback(b, p, end);
                 else if (pt == 204 && sub == 2 && plen >= 8 && Get32(b, p + 4) == 0x43415354) ReceiverLog(b, p, end);
+                else if (pt == 207 && plen >= 16 && b[p + 4] == 4 && Environment.GetEnvironmentVariable("BF_NODLRR") != "1") ReplyDlrr(b, p);
                 i = end;
             }
+        }
+
+        // the receiver's XR "receiver reference time" report: Chrome's sender answers it with a DLRR block so the receiver can measure the
+        // round trip (and with it the clock offset it plays frames by)
+        int dlrrSent;
+        public readonly List<double> ClockOffs = new List<double>();
+        public volatile bool UseShift = Environment.GetEnvironmentVariable("BF_SHIFT") == "1";
+        double NtpShift;
+        public bool HaveClock { get { lock (RtcpSeen) return ClockOffs.Count > 0; } }
+        void ReplyDlrr(byte[] b, int p)
+        {
+            CsStream s = ByRecv(Get32(b, p));
+            if (s == null) return;
+            double tvNtp = Get32(b, p + 8) + Get32(b, p + 12) / 4294967296.0;
+            double off = tvNtp - (ntpAtZero + Now);
+            lock (RtcpSeen)
+            {
+                ClockOffs.Add(off); if (ClockOffs.Count > 400) ClockOffs.RemoveAt(0);
+                if (ClockOffs.Count == 1) NtpShift = off; else NtpShift += 0.1 * (off - NtpShift);   // follow the TV's own clock (it can be seconds off)
+            }
+            uint lrr = (Get32(b, p + 8) << 16) | (Get32(b, p + 12) >> 16);
+            var o = new byte[20];
+            o[0] = 0x80; o[1] = 207; o[2] = 0; o[3] = 4;
+            Put32(o, 4, s.Ssrc);
+            o[8] = 5; o[9] = 0; o[10] = 0; o[11] = 3;
+            Put32(o, 12, s.RecvSsrc);
+            Put32(o, 16, lrr);
+            // the delay since that report arrived: well under a millisecond, here (the receiver subtracts it); 1/65536 s units
+            var o2 = new byte[24]; Array.Copy(o, o2, 20); Put32(o2, 20, 0); o2[3] = 5;
+            Raw(o2);
+            dlrrSent++;
         }
 
         void Feedback(byte[] b, int p, int end)
@@ -6220,7 +6260,17 @@ namespace BatteryFloat
                 Retransmit(s, fid, pid);
                 if (pid != 0xFFFF) for (int bit = 0; bit < 8; bit++) if ((bits & (1 << bit)) != 0) Retransmit(s, fid, pid + 1 + bit);
             }
+            if (FbDbg != null)
+            {
+                var sb = new StringBuilder();
+                sb.AppendFormat("{0:0.000} {1} sent={2} ck={3} loss={4} dly={5}", Now, s.Name, maxSent, ck, loss, delay);
+                int q2 = p + 16;
+                for (int k = 0; k < loss && q2 + 4 <= end; k++, q2 += 4) sb.AppendFormat(" [f{0} p{1:x} m{2:x2}]", b[q2], (b[q2 + 1] << 8) | b[q2 + 2], b[q2 + 3]);
+                if (q2 + 6 <= end && Get32(b, q2) == 0x43535432) { sb.AppendFormat(" CST2 n={0} sz={1} bits=", b[q2 + 4], b[q2 + 5]); for (int z = 0; z < b[q2 + 5] && q2 + 6 + z < end; z++) sb.Append(b[q2 + 6 + z].ToString("x2")); }
+                string full = sb.ToString(); lock (FbDbg) if (FbDbg.Count < 20000) FbDbg.Add(full + "	" + s.Name + " ck=" + ck + " loss=" + loss + (loss > 0 ? full.Substring(full.IndexOf("[")) : "") + (full.Contains("bits=") ? full.Substring(full.IndexOf("bits=")) : ""));
+            }
         }
+        public List<string> FbDbg;
 
         void Retransmit(CsStream s, uint fid, int pid)
         {
@@ -6277,6 +6327,8 @@ namespace BatteryFloat
         public DateTime Spawned = DateTime.UtcNow;
         public volatile bool Ready;           // the receiver answered: frames may go out
         public bool NeedKey = true, AudioMode;
+        static int EnvI(string n) { int v; return int.TryParse(Environment.GetEnvironmentVariable(n), out v) ? v : 0; }
+        readonly int ADelay = EnvI("BF_ADELAY"), VDelay = EnvI("BF_VDELAY");
         public long VideoIn, AudioIn, Dropped;
         public readonly List<string> AudioDbg = new List<string>();
         public double VideoLagSeen, AudioLagSeen;
@@ -6305,7 +6357,7 @@ namespace BatteryFloat
         }
         readonly Clock vClock = new Clock(), aClock = new Clock();
         long vFrames;
-        uint aRtp0; bool aHave;
+        uint aRtp0; bool aHave; double aFirstTs;
 
         void Log(Process p, bool video)
         {
@@ -6351,6 +6403,7 @@ namespace BatteryFloat
             double ts = vClock.Map(vFrames++ / (double)Fps, arrival, VideoLagSec);
             VideoLagSeen = arrival - ts;
             if (!Ready) { NeedKey = true; return; }
+            if (VDelay > 0 && Audio != null && (!Audio.Started || Out.Now - Audio.FirstSent < VDelay / 1000.0)) { NeedKey = true; return; }
             if (NeedKey) { if (!key) { Dropped++; return; } NeedKey = false; }
             if (Trace != null && Video.Frames < 3)
             {
@@ -6387,9 +6440,12 @@ namespace BatteryFloat
                         if (!aHave) { aRtp0 = rts; aHave = true; }
                         AudioIn++;
                         double ts = aClock.Map((uint)(rts - aRtp0) / 48000.0, arrival, AudioLagSec);
+                        if (Environment.GetEnvironmentVariable("BF_AEXACT") == "1") { double med = (uint)(rts - aRtp0) / 48000.0; if (!Audio.Started && Ready && (Video.Started || AudioMode || VDelay > 0)) aFirstTs = ts - med; if (aFirstTs != 0) ts = aFirstTs + med; }
+                        ts += EnvI("BF_ASHIFT") / 1000.0;
                         AudioLagSeen = arrival - ts;
                         lock (AudioDbg) if (AudioDbg.Count < 4000) AudioDbg.Add(string.Format("#{0} arr {1:0.000} ts {2:0.000} len {3} ready {4}", AudioIn, arrival, ts, n, Ready));
-                        if (!Ready || (!Video.Started && !AudioMode)) continue;   // both streams start together: the receiver stalls audio that runs ahead of the first picture
+                        if (!Ready || (!Video.Started && !AudioMode && VDelay <= 0)) continue;
+                        if (ADelay > 0 && (!Video.Started || Out.Now - Video.FirstSent < ADelay / 1000.0)) continue;   // both streams start together: the receiver stalls audio that runs ahead of the first picture
                         int hdr = 12 + (b[0] & 0x0F) * 4;
                         if ((b[0] & 0x10) != 0 && hdr + 4 <= n) hdr += 4 + 4 * ((b[hdr + 2] << 8) | b[hdr + 3]);
                         if (n <= hdr) continue;
@@ -6510,7 +6566,8 @@ namespace BatteryFloat
         public const string NsWebrtc = "urn:x-cast:com.google.cast.webrtc";
         string launchApp = AppId;
         public int TargetDelayMs = 200;                   // the receiver plays every frame this long after it was captured: the delay, and the buffer that keeps it steady
-        public int MirrorKbps = 8000, MirrorFps = 30, MirrorGop = 30;
+        public int MirrorKbps = EnvInt("BF_KBPS", 8000), MirrorFps = EnvInt("BF_FPS", 30), MirrorGop = EnvInt("BF_GOP", 30);
+        static int EnvInt(string n, int d) { int v; return int.TryParse(Environment.GetEnvironmentVariable(n), out v) && v > 0 ? v : d; }
         public string MirrorEncoder, MirrorKind = "";     // the tests pin an encoder kind; MirrorKind is the one used
         public CsPipeline Pipe;
         public CsSender Snd;
@@ -6717,10 +6774,11 @@ namespace BatteryFloat
                 bool withAudio = la != null || MirrorTestAudio != null;
                 var snd = new CsSender(); Snd = snd;
                 snd.Trace = Trace;
+                if (Environment.GetEnvironmentVariable("BF_FBDBG") == "1") snd.FbDbg = new List<string>();
                 var pipe = new CsPipeline(); Pipe = pipe;
                 pipe.Out = snd; pipe.Trace = Trace; pipe.Fps = MirrorFps; pipe.AudioMode = AudioOnly;
-                CsStream audioS = withAudio ? CsSender.NewStream("audio", 0, true, 127, 48000) : null;
-                CsStream videoS = CsSender.NewStream("video", withAudio ? 1 : 0, false, 96, 90000);
+                CsStream audioS = withAudio ? CsSender.NewStream("audio", Environment.GetEnvironmentVariable("BF_SWAPIDX") == "1" ? 1 : 0, true, 127, 48000) : null;
+                CsStream videoS = CsSender.NewStream("video", withAudio ? (Environment.GetEnvironmentVariable("BF_SWAPIDX") == "1" ? 0 : 1) : 0, false, 96, 90000);
                 pipe.Video = videoS; pipe.Audio = audioS;
                 snd.Streams = AudioOnly ? new[] { audioS } : withAudio ? new[] { audioS, videoS } : new[] { videoS };
                 if (!AudioOnly) pipe.StartVideo(ff, vargs);
@@ -6755,6 +6813,14 @@ namespace BatteryFloat
                 snd.Open(Tv.Host, udp);
                 snd.PictureLoss = delegate { pipe.NeedKey = true; };
                 snd.SendReports();
+                // the TV needs about half a second after the answer before it listens: what is sent earlier is lost, comes back as a NACK long
+                // after its playout time, and has left the audio pipeline stuck. So nothing is sent until the TV has shown life.
+                if (Environment.GetEnvironmentVariable("BF_NOWAIT") != "1")
+                {
+                    var rw = Stopwatch.StartNew();
+                    while ((snd.RxPackets == 0 || (snd.UseShift && !snd.HaveClock)) && rw.ElapsedMilliseconds < 3000) { Check(); snd.SendReports(true); Thread.Sleep(50); }
+                    T("receiver alive after " + rw.ElapsedMilliseconds + " ms (" + snd.RxPackets + " packets)");
+                }
                 int dly; if (int.TryParse(Environment.GetEnvironmentVariable("BF_DELAY"), out dly) && dly > 0) { for (int q = 0; q < dly; q += 100) { snd.SendReports(); Thread.Sleep(100); } }
                 pipe.Ready = true;
                 var fw = Stopwatch.StartNew();
@@ -6770,8 +6836,16 @@ namespace BatteryFloat
                 EngineUsed = "mirror";
                 Set("casting", "Casting to " + Tv.Name);
                 var tick = Stopwatch.StartNew();
+                var probe = Stopwatch.StartNew(); int probes = 0;
                 while (!stopping.WaitOne(250))
                 {
+                    if (Trace != null && Environment.GetEnvironmentVariable("BF_STATUS") == "1" && probe.ElapsedMilliseconds > 2500 * (probes + 1) && probes < 4)
+                    {
+                        probes++;
+                        string gs = probes == 1 ? "[\"wifiSnr\",\"wifiSpeed\",\"wifiFcsError\"]" : probes == 2 ? "[\"audioPlayoutDelay\",\"videoPlayoutDelay\",\"playoutDelay\",\"stats\",\"status\"]" : "[]";
+                        try { link.Send(transportId, NsWebrtc, "{\"type\":\"GET_STATUS\",\"seqNum\":" + (10 + probes) + ",\"get\":" + gs + "}"); } catch { }
+                        if (probes == 3) try { link.Send(transportId, NsWebrtc, "{\"type\":\"GET_CAPABILITIES\",\"seqNum\":20}"); } catch { }
+                    }
                     if (!AudioOnly && !pipe.VideoAlive) { Fail((Target.Screen ? "Screen capture stopped." : "The captured window closed.") + " " + pipe.LastError); return true; }
                     if ((DateTime.UtcNow - snd.LastRx).TotalSeconds > 12) { Fail("The TV stopped answering the stream."); return true; }
                     if (tick.ElapsedMilliseconds >= 5000 && Trace != null) { tick.Restart(); Trace("STATS " + snd.Stats() + "vIn " + pipe.VideoIn + " aIn " + pipe.AudioIn + " drop " + pipe.Dropped + " vLag " + pipe.VideoLagSeen.ToString("0.000") + " aLag " + pipe.AudioLagSeen.ToString("0.000")); }
@@ -6800,16 +6874,17 @@ namespace BatteryFloat
             }
         }
 
+        static string Ext() { string e = Environment.GetEnvironmentVariable("BF_RTPEXT"); return string.IsNullOrEmpty(e) ? "" : "\"rtpExtensions\":\"" + e + "\","; }
         public string OfferJson(CsStream a, CsStream v, int w, int h)
         {
             var sb = new StringBuilder();
             sb.Append("{\"type\":\"OFFER\",\"seqNum\":1,\"offer\":{\"castMode\":\"mirroring\",\"supportedStreams\":[");
             if (a != null)
                 sb.Append("{\"index\":" + a.Index + ",\"type\":\"audio_source\",\"codecName\":\"opus\",\"rtpProfile\":\"cast\",\"rtpPayloadType\":" + a.PayloadType + ",\"ssrc\":" + a.Ssrc
-                    + ",\"targetDelay\":" + TargetDelayMs + ",\"aesKey\":\"" + CsCrypto.Hex(a.Key) + "\",\"aesIvMask\":\"" + CsCrypto.Hex(a.Mask) + "\",\"receiverRtcpEventLog\":true,"
+                    + ",\"targetDelay\":" + TargetDelayMs + ",\"aesKey\":\"" + CsCrypto.Hex(a.Key) + "\",\"aesIvMask\":\"" + CsCrypto.Hex(a.Mask) + "\",\"receiverRtcpEventLog\":true," + Ext()
                     + "\"timeBase\":\"1/48000\",\"channels\":2,\"bitRate\":128000,\"codecParameter\":\"\"},");
             if (!AudioOnly) sb.Append("{\"index\":" + v.Index + ",\"type\":\"video_source\",\"codecName\":\"h264\",\"rtpProfile\":\"cast\",\"rtpPayloadType\":" + v.PayloadType + ",\"ssrc\":" + v.Ssrc
-                + ",\"targetDelay\":" + TargetDelayMs + ",\"aesKey\":\"" + CsCrypto.Hex(v.Key) + "\",\"aesIvMask\":\"" + CsCrypto.Hex(v.Mask) + "\",\"receiverRtcpEventLog\":true,"
+                + ",\"targetDelay\":" + TargetDelayMs + ",\"aesKey\":\"" + CsCrypto.Hex(v.Key) + "\",\"aesIvMask\":\"" + CsCrypto.Hex(v.Mask) + "\",\"receiverRtcpEventLog\":true," + Ext()
                 + "\"timeBase\":\"1/90000\",\"channels\":1,\"codecParameter\":\"\",\"maxFrameRate\":\"" + MirrorFps + "/1\",\"maxBitRate\":" + (MirrorKbps * 1000)
                 + ",\"protection\":\"\",\"profile\":\"\",\"level\":\"\",\"errorRecoveryMode\":\"\",\"resolutions\":[{\"width\":" + w + ",\"height\":" + h + "}]}");
             if (AudioOnly && sb[sb.Length - 1] == ',') sb.Length--;
@@ -7549,7 +7624,9 @@ namespace BatteryFloat
                 }
                 if (s.Snd != null) lock (s.Snd.RtcpSeen) foreach (var kv in s.Snd.RtcpSample) L("RTCP " + kv.Key + " " + kv.Value);
                 if (s.Pipe != null) L("ffmpeg stderr: " + s.Pipe.LastError);
+                if (s.Snd != null) lock (s.Snd.RtcpSeen) if (s.Snd.ClockOffs.Count > 0) L("TV clock minus ours (ms): n=" + s.Snd.ClockOffs.Count + " min=" + (s.Snd.ClockOffs.Min() * 1000).ToString("0") + " max=" + (s.Snd.ClockOffs.Max() * 1000).ToString("0") + " first=" + (s.Snd.ClockOffs[0] * 1000).ToString("0"));
                 if (s.Snd != null) L("last audio feedback " + s.Snd.LastAudioFb);
+                if (s.Snd != null && s.Snd.FbDbg != null) lock (s.Snd.FbDbg) { string last = ""; int cnt = 0; foreach (string fl in s.Snd.FbDbg) { string[] kp = fl.Split('	'); if (kp[1] == last) { cnt++; continue; } if (cnt > 0) L("   ... x" + cnt); L("FB " + kp[0]); last = kp[1]; cnt = 0; } if (cnt > 0) L("   ... x" + cnt); }
                 if (s.Snd != null) lock (s.Snd.FrameDbg) for (int di = 120; di < Math.Min(140, s.Snd.FrameDbg.Count); di++) L("FR " + s.Snd.FrameDbg[di]);
                 if (s.Http != null) lock (s.Http.Log) foreach (string h in s.Http.Log.Take(25)) L("HTTP " + h);
                 s.Stop(true);
