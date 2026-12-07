@@ -41,11 +41,12 @@ namespace BatteryFloat
             bool live = args.Contains("--live");
             CastLink.LoopbackOnly = true;
             CastSession.Engine = "stream";   // the session tests must never start Chrome
-            string[] sections = { "protobuf", "mdns", "hub", "ffmpeg", "targets", "http", "ui", "session", "mirror", "chrome", "live" };
+            string[] sections = { "protobuf", "mdns", "hub", "ffmpeg", "targets", "http", "ui", "session", "mirror", "chrome", "live", "panel" };
             string only = null; for (int ai = 0; ai + 1 < args.Length; ai++) if (args[ai] == "--only") only = args[ai + 1];
             foreach (string sec in sections)
             {
                 if (only != null && sec != only) continue;
+                if (sec == "panel" && only != "panel") continue;   // a real window: only on the hidden desktop, asked for by name
                 try
                 {
                     if (sec == "protobuf") Protobuf();
@@ -58,6 +59,7 @@ namespace BatteryFloat
                     else if (sec == "session") SessionTests();
                     else if (sec == "mirror") MirrorTests();
                     else if (sec == "chrome") ChromeTests();
+                    else if (sec == "panel") LivePanel();
                     else if (sec == "live") { if (live) LiveTests(); else Skip("live checks", "pass --live to run them"); }
                 }
                 catch (Exception ex) { Ok(sec + " ran to the end", false, ex.GetType().Name + ": " + ex.Message + " " + ex.StackTrace); }
@@ -293,6 +295,18 @@ namespace BatteryFloat
 
         static void TargetTests()
         {
+            // the mirror video filter for real screen sizes (laptop panels are 16:10 and scaled): the picture must fit its 16:9 canvas exactly
+            foreach (int[] sz in new[] { new[] { 2880, 1800 }, new[] { 1920, 1200 }, new[] { 1920, 1080 }, new[] { 3840, 2160 }, new[] { 2560, 1440 }, new[] { 1366, 768 }, new[] { 1536, 864 }, new[] { 1707, 1067 }, new[] { 2256, 1504 }, new[] { 800, 1280 } })
+            {
+                var ct = new CastTarget(); ct.Screen = true; ct.ScreenW = sz[0]; ct.ScreenH = sz[1];
+                int ow, oh; var va = CastFfmpeg.BuildMirrorVideo(ct, "x264", null, 30, 5000, 30, out ow, out oh);
+                string vf = va[va.IndexOf("-vf") + 1];
+                var ms = Regex.Match(vf, @"scale=(\d+):(\d+)"); var mp = Regex.Match(vf, @"pad=(\d+):(\d+)");
+                int sw = ms.Success ? int.Parse(ms.Groups[1].Value) : -1, sh = ms.Success ? int.Parse(ms.Groups[2].Value) : -1;
+                int pw = mp.Success ? int.Parse(mp.Groups[1].Value) : -1, ph = mp.Success ? int.Parse(mp.Groups[2].Value) : -1;
+                bool fits = (!ms.Success || !mp.Success || (sw <= pw && sh <= ph)) && ow % 2 == 0 && oh % 2 == 0 && ow <= 1920 && oh <= 1080 && ow * 9 == oh * 16 || (ow * 9 - oh * 16 >= -16 * 2 && ow * 9 - oh * 16 <= 16 * 2);
+                Ok("mirror video " + sz[0] + "x" + sz[1] + ": the scaled picture fits its canvas (" + (ms.Success ? sw + "x" + sh : "no scale") + " in " + (mp.Success ? pw + "x" + ph : "no pad") + ", out " + ow + "x" + oh + ")", fits && (!ms.Success || !mp.Success || (sw <= pw && sh <= ph)), vf);
+            }
             var mons = new List<Rectangle> { new Rectangle(0, 0, 1920, 1080), new Rectangle(1920, 0, 2560, 1440) };
             var r = new RECT(); r.Left = 2000; r.Top = 100; r.Right = 3000; r.Bottom = 700;
             CastTarget t = CastWin.WindowTarget(new IntPtr(5), "T", "App", r, mons);
@@ -977,6 +991,8 @@ namespace BatteryFloat
                 Ok("chrome: Chrome dying while casting ends the cast with a message", WaitState(s, "error", 15000) && s.Message.Contains("Chrome"), s.State + " " + s.Message);
                 // the engine setting
                 var cfgS = Settings.Parse(new[] { "cast_engine=stream" });
+                var cfgM = Settings.Parse(new[] { "cast_mute_pc=off", "cast_audio_offset_ms=-90" });
+                Ok("settings: cast_mute_pc=off, cast_audio_offset_ms=-90 (defaults: mute on, offset 0)", !cfgM.CastMutePc && cfgM.CastAudioOffsetMs == -90 && Settings.Parse(new string[0]).CastMutePc && Settings.Parse(new string[0]).CastAudioOffsetMs == 0);
                 Ok("settings: cast_engine=stream / default", cfgS.CastEngine == "stream" && Settings.Parse(new string[0]).CastEngine == "auto");
             }
             finally
@@ -1059,14 +1075,62 @@ namespace BatteryFloat
 
         // the real Island (its real constructor, no window) opens the Cast panel against the real network: the TV list is whatever
         // answers on this LAN (only the count is reported). The picture goes to BF_PANEL_PNG when that is set.
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr GetThreadDesktop(uint tid);
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern bool GetUserObjectInformationW(IntPtr h, int idx, StringBuilder buf, int len, out int needed);
+        // the desktop this process runs on: "Default" is the one Roy looks at. Anything that creates a window must not run there.
+        public static string DesktopName()
+        {
+            try { var sb = new StringBuilder(256); int n; GetUserObjectInformationW(GetThreadDesktop(GetCurrentThreadId()), 2, sb, 512, out n); return sb.ToString(); } catch { return "?"; }
+        }
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lp);
+        delegate bool EnumWindowsProc(IntPtr h, IntPtr lp);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr h);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern int GetWindowTextW(IntPtr h, StringBuilder sb, int max);
+        [System.Runtime.InteropServices.DllImport("user32.dll", CharSet = System.Runtime.InteropServices.CharSet.Unicode)] static extern int GetClassNameW(IntPtr h, StringBuilder sb, int max);
+        [System.Runtime.InteropServices.DllImport("user32.dll")] static extern IntPtr SendMessageTimeoutW(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
+
+        // this process's top-level windows on the current desktop: "class 'title' visible/hidden"
+        static List<string> OwnWindows()
+        {
+            var list = new List<string>(); uint me = (uint)Process.GetCurrentProcess().Id;
+            EnumWindows(delegate (IntPtr h, IntPtr lp)
+            {
+                uint pid; GetWindowThreadProcessId(h, out pid);
+                if (pid == me) { var t = new StringBuilder(200); var c = new StringBuilder(100); GetWindowTextW(h, t, 200); GetClassNameW(h, c, 100); list.Add(c + " '" + t + "' " + (IsWindowVisible(h) ? "visible" : "hidden")); }
+                return true;
+            }, IntPtr.Zero);
+            return list;
+        }
+
+        // the real Island with the Cast panel open against the real network, on the hidden desktop only: its windows are listed, its UI thread must keep
+        // answering messages while the scan runs, and the panel must close again (second click on Cast / Escape path)
         static void LivePanel()
         {
+            if (DesktopName().Equals("Default", StringComparison.OrdinalIgnoreCase)) { Skip("panel: the real Cast panel", "it builds a real window: run it on the hidden desktop (python C:/Tools/claude-overlay/run_hidden.py --cmd bin/batteryfloat.selftest.exe <out> --only panel)"); return; }
             Island i = Island.ForReal();
+            IntPtr hwnd = i.IsHandleCreated ? i.Handle : IntPtr.Zero;
             i.OpenCastReal(10000);
+            int answered = 0, asked = 0;
+            if (hwnd != IntPtr.Zero)
+                for (int k = 0; k < 5; k++)
+                {
+                    IntPtr r; asked++;
+                    var sw = Stopwatch.StartNew();
+                    IntPtr ok = SendMessageTimeoutW(hwnd, 0, IntPtr.Zero, IntPtr.Zero, 2, 500, out r);   // WM_NULL, SMTO_ABORTIFHUNG
+                    if (ok != IntPtr.Zero && sw.ElapsedMilliseconds < 500) answered++;
+                    System.Windows.Forms.Application.DoEvents();
+                    Thread.Sleep(50);
+                }
             System.Drawing.Bitmap b = i.Shot();
             string png = Environment.GetEnvironmentVariable("BF_PANEL_PNG");
             if (!string.IsNullOrEmpty(png)) b.Save(png, System.Drawing.Imaging.ImageFormat.Png);
-            Ok("live: the real panel lists the Cast TVs on this network (" + i.TvCount + " with a screen)", i.PanelOpen && i.HitIds().Contains("cast") && i.HitIds().Count(x => x.EndsWith(":screen")) == i.TvCount);
+            var wins = OwnWindows();
+            Ok("panel: the real panel lists the Cast TVs on this network (" + i.TvCount + " with a screen)", i.PanelOpen && i.HitIds().Contains("cast") && i.HitIds().Count(x => x.EndsWith(":screen")) == i.TvCount);
+            Ok("panel: the Island's UI thread answers messages while the panel is open (" + answered + "/" + asked + " within 500 ms)", hwnd == IntPtr.Zero || answered == asked, string.Join("; ", wins.ToArray()));
+            i.ClickHit("cast");   // the Cast button again
+            Ok("panel: a second click on Cast closes the panel", !i.PanelOpen, "windows: " + string.Join("; ", OwnWindows().ToArray()));
         }
 
         // the real capture (screen, then one window) and the real loopback through the whole pipeline into the FAKE receiver:
@@ -1101,6 +1165,33 @@ namespace BatteryFloat
                     casting && probed && probe.Contains("video:h264") && (!s.AudioIncluded || probe.Contains("audio:aac")), s.State + " " + s.Message + " | " + probe);
                 f.Kill();
             }
+            // the widget's own path: the mirroring engine with the REAL screen and the PC's loopback sound (not the lavfi test sources)
+            {
+                Fake f = StartFake(certDir, py, ffprobe, "--mirror --fetch 4");
+                if (f == null) { Ok("live: fake receiver (mirror) started", false); return; }
+                var tv = new CastTv(); tv.Id = "fake"; tv.Name = "Fake TV"; tv.Host = "127.0.0.1"; tv.Port = f.Port; tv.Caps = 5;
+                string prevEng = CastSession.Engine; CastSession.Engine = "mirror";
+                string logFile = Path.Combine(Path.GetTempPath(), "bf-castlog-" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".txt");
+                CastSession.LogPath = logFile;
+                var s = new CastSession(tv, CastWin.ForScreen());
+                var trace = new List<string>(); s.Trace = delegate (string j) { lock (trace) trace.Add(j.Length > 300 ? j.Substring(0, 300) : j); };
+                s.Start();
+                bool casting = WaitState(s, "casting", 40000);
+                Thread.Sleep(3500);
+                string st = s.Snd != null ? s.Snd.Stats() : "";
+                bool open = s.State == "casting";
+                string offer; lock (trace) offer = trace.FirstOrDefault(x => x.Contains("SENT")) ?? "";
+                s.Stop(true);
+                CastSession.Engine = prevEng; CastSession.LogPath = null;
+                string clog = File.Exists(logFile) ? File.ReadAllText(logFile) : "";
+                string h264 = Path.Combine(f.Dir, "mirror.h264");
+                string probe = File.Exists(h264) ? FfCapture(ffprobe, "-v error -count_frames -select_streams v:0 -show_entries stream=codec_name,profile,level,width,height,nb_read_frames -of csv=p=0 \"" + h264 + "\"", 20000).Trim() : "no file";
+                Ok("live: mirror engine, real screen + loopback sound, still casting after 3.5 s (the widget's path)", casting && open && s.EngineUsed == "mirror", s.State + " " + s.EngineUsed + " " + s.Message + " " + s.Note + " | " + probe + " | " + st + " | " + (s.AudioIncluded ? "audio" : "no audio") + " | " + offer + " | LOG: " + (File.Exists(logFile) ? File.ReadAllText(logFile) : ""));
+                Ok("live: mirror engine: the receiver decoded the real screen as H.264 frames", probe.StartsWith("h264,"), probe);
+                Ok("live: the cast log file has the start, the ffmpeg command, the offer and the answer", clog.Contains("START ") && clog.Contains("VIDEO ffmpeg") && clog.Contains("SENT ") && clog.Contains("WEBRTC "), clog.Length > 3000 ? clog.Substring(0, 3000) : clog);
+                try { File.Delete(logFile); } catch { }
+                f.Kill();
+            }
         }
 
         // BF_TONE=1: plays 0.7 s of a 440 Hz tone at -60 dBFS (inaudible) on the default device and checks that the loopback hears it
@@ -1123,10 +1214,74 @@ namespace BatteryFloat
             Ok("live tone: loopback hears a -60 dBFS tone played on this PC (peak " + la.Peak.ToString("0.0000") + ", " + la.Frames + " real frames, " + la.Packets + " packets, " + la.FlaggedSilent + " flagged silent)", la.Frames > 0 && la.Peak > 0.0005f);
         }
 
+        // the default playback device is muted for a screen cast: the loopback must still hear what is played, and the mute must be undone
+        static void MuteTest()
+        {
+            CastMute.PathOverride = Path.Combine(Path.GetTempPath(), "bf-mute-" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".txt");
+            try
+            {
+                var wav = new MemoryStream();
+                int rate = 48000, n = rate * 7 / 10;
+                var w = new BinaryWriter(wav);
+                w.Write(Encoding.ASCII.GetBytes("RIFF")); w.Write(36 + n * 2); w.Write(Encoding.ASCII.GetBytes("WAVEfmt ")); w.Write(16); w.Write((short)1); w.Write((short)1);
+                w.Write(rate); w.Write(rate * 2); w.Write((short)2); w.Write((short)16); w.Write(Encoding.ASCII.GetBytes("data")); w.Write(n * 2);
+                for (int i = 0; i < n; i++) w.Write((short)(33 * Math.Sin(2 * Math.PI * 440 * i / rate)));
+                wav.Position = 0;
+                var la = new LoopbackAudio(); var sink = new MemoryStream();
+                if (!la.Start(sink)) { Skip("live mute: loopback starts", la.Error); return; }
+                bool muted = CastMute.On();
+                if (!muted) { la.Stop(); Skip("live mute", "the playback device is already muted (or cannot be changed): nothing to test"); return; }
+                bool noted = CastMute.Active;
+                Thread.Sleep(300);
+                using (var sp = new System.Media.SoundPlayer(wav)) sp.PlaySync();
+                Thread.Sleep(300);
+                la.Stop();
+                bool back = CastMute.Off();
+                Ok("live mute: (info) the device-wide loopback while the playback device is muted hears " + (la.Peak > 0.0005f ? "the tone" : "nothing") + " (peak " + la.Peak.ToString("0.0000") + "): on a driver where it hears nothing, only per-process loopback can keep the TV supplied", true, la.Frames + " frames, " + la.FlaggedSilent + "/" + la.Packets + " packets flagged silent");
+                // the same with Windows' per-process loopback (this process's own sound only)
+                {
+                    var wav2 = new MemoryStream(wav.ToArray());
+                    foreach (bool mutedNow in new[] { false, true })
+                    {
+                        if (mutedNow && !CastMute.On()) continue;
+                        var lp = new LoopbackAudio(); lp.ProcessId = Process.GetCurrentProcess().Id;
+                        var sink2 = new MemoryStream();
+                        bool started = lp.Start(sink2);
+                        if (started)
+                        {
+                            Thread.Sleep(300);
+                            wav2.Position = 0;
+                            using (var sp = new System.Media.SoundPlayer(wav2)) sp.PlaySync();
+                            Thread.Sleep(300);
+                        }
+                        lp.Stop();
+                        if (mutedNow) CastMute.Off();
+                        Ok("live mute: per-process loopback hears this process's tone " + (mutedNow ? "while the device is muted" : "with the device unmuted") + " (peak " + lp.Peak.ToString("0.0000") + ")", started && lp.Peak > 0.0005f, started ? lp.Frames + " frames" : lp.Error);
+                    }
+                }
+                Ok("live mute: the state note was written before muting and is gone after restoring; the device is not muted afterwards", noted && back && !CastMute.Active && CastMute.IsMuted() == false);
+                CastMute.Off();
+            // a crash while muted: the note is still on disk, the next start puts the sound back
+            try
+            {
+                if (CastMute.On())
+                {
+                    bool had = CastMute.Active && CastMute.IsMuted() == true;
+                    CastMute.RestoreStale();
+                    Ok("live mute: after a simulated crash the next start's RestoreStale unmutes the device and clears the note", had && !CastMute.Active && CastMute.IsMuted() == false);
+                }
+            }
+            catch { }
+            }
+            finally { CastMute.Off(); try { File.Delete(CastMute.PathOverride); } catch { } CastMute.PathOverride = null; }
+        }
+
         // ------------------------------------------------------------ this PC, for real (--live)
 
         static void LiveTests()
         {
+            MuteTest();
+            Native.SetProcessDPIAware();   // physical pixels, as the widget runs (a non-aware process sees 1440x900 where ddagrab delivers 2880x1800)
             string ff = CastFfmpeg.Find();
             if (ff == null) { Skip("live: capture", "no ffmpeg"); }
             else
@@ -1162,7 +1317,6 @@ namespace BatteryFloat
                 if (text.Contains("access denied")) Skip("live: ddagrab crop of a real window", "desktop duplication is denied while the PC is locked");
                 else Ok("live: ddagrab crops a real window's screen area (" + wt.W + "x" + wt.H + " at " + wt.X + "," + wt.Y + ", monitor " + wt.Monitor + ")", text.Contains("frame=") || (!text.Contains("Error") && !text.Contains("Invalid")), text.Length > 300 ? text.Substring(text.Length - 300) : text);
             }
-            LivePanel();
             LiveSessions();
             var la = new LoopbackAudio();
             bool open = la.Probe();

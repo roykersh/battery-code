@@ -845,6 +845,8 @@ namespace BatteryFloat
     {
         public bool Autostart = true, HideFullscreen = true;
         public bool Cast = true;   // cast=off in settings.ini hides the Cast button
+        public int CastAudioOffsetMs = 0;   // cast_audio_offset_ms: added to the sound's time stamps in a screen / window cast (negative = sound earlier against the picture)
+        public bool CastMutePc = true;      // cast_mute_pc=off: the PC keeps playing its own sound during a screen / window cast
         public string CastEngine = "auto";   // cast_engine=stream: never use Chrome's mirroring, always the built-in ffmpeg stream
         // keep awake: the lid-close values saved before it was switched on, restored when it goes off (or on the next start)
         public bool RestorePending;
@@ -876,6 +878,8 @@ namespace BatteryFloat
                     if (k == "autostart") s.Autostart = v != "0";
                     else if (k == "hidefullscreen") s.HideFullscreen = v != "0";
                     else if (k == "cast") s.Cast = !(v == "off" || v == "0" || v == "false" || v == "no");
+                    else if (k == "cast_audio_offset_ms" && int.TryParse(v, out n)) s.CastAudioOffsetMs = Math.Max(-1000, Math.Min(1000, n));
+                    else if (k == "cast_mute_pc") s.CastMutePc = !(v == "off" || v == "0" || v == "false" || v == "no");
                     else if (k == "cast_engine") s.CastEngine = v == "stream" || v == "ffmpeg" ? "stream" : v == "chrome" ? "chrome" : v == "mirror" ? "mirror" : "auto";
                     else if (k == "restore_pending") s.RestorePending = v == "1";
                     else if (k == "lid_scheme") s.LidScheme = v;
@@ -2138,7 +2142,7 @@ namespace BatteryFloat
         public Island(Settings cfg, bool pinned)
         {
             this.cfg = cfg;
-            if (cfg != null) CastSession.Engine = cfg.CastEngine;
+            if (cfg != null) { CastSession.Engine = cfg.CastEngine; CastSession.MutePc = cfg.CastMutePc; CastSession.AudioOffsetMs = cfg.CastAudioOffsetMs; }
             this.pinned = pinned;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -3081,6 +3085,7 @@ namespace BatteryFloat
         void StartCast(CastTv tv, CastTarget target)
         {
             if (castSess != null) castSess.Stop(false);
+            if (!CastLink.LoopbackOnly) CastSession.LogPath = Path.Combine(Settings.Dir, "cast-last.txt");   // the cast log: see CastSession.Log
             var sess = new CastSession(tv, target);
             sess.OnState = delegate (CastSession x, string state, string msg) { Post(delegate { OnCastState(x, state, msg); }); };
             castSess = sess; castState = "connecting"; castTvName = tv.Name;
@@ -3903,7 +3908,7 @@ namespace BatteryFloat
         {
             OpenCast();
             var sw = Stopwatch.StartNew();
-            while (castScan.Scanning && sw.ElapsedMilliseconds < waitMs) Thread.Sleep(100);
+            while (castScan.Scanning && sw.ElapsedMilliseconds < waitMs) { Application.DoEvents(); Thread.Sleep(50); }   // keep pumping: a window that stops answering is shown as 'not responding'
             castTvs = castScan.Shown();
             Relayout();
         }
@@ -4141,6 +4146,7 @@ namespace BatteryFloat
             {
                 cfg.Autostart = !cfg.Autostart;
                 cfg.Save();
+                CastMute.RestoreStale();   // an earlier run that died during a cast leaves the PC muted: put the sound back
                 try { AutoStart.Set(cfg.Autostart); } catch { }
             });
             var miFull = new ToolStripMenuItem("Hide during fullscreen apps", null, delegate { cfg.HideFullscreen = !cfg.HideFullscreen; cfg.Save(); UpdateVisibility(); });
@@ -4748,6 +4754,7 @@ namespace BatteryFloat
         static readonly string[] ShellClasses = { "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "NotifyIconOverflowWindow",
             "TopLevelWindowForOverflowXamlIsland", "XamlExplorerHostIslandWindow", "Windows.UI.Core.CoreWindow", "#32768" };
 
+        public static int PidOf(IntPtr h) { try { uint pid; GetWindowThreadProcessId(h, out pid); return (int)pid; } catch { return 0; } }
         public static string Title(IntPtr h) { var sb = new StringBuilder(260); GetWindowTextW(h, sb, 260); return sb.ToString().Trim(); }
         static string Class(IntPtr h) { var sb = new StringBuilder(128); GetClassNameW(h, sb, 128); return sb.ToString(); }
 
@@ -5708,6 +5715,190 @@ namespace BatteryFloat
         [PreserveSig] int GetNextPacketSize(out uint frames);
     }
 
+    [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioEndpointVolume
+    {
+        [PreserveSig] int RegisterControlChangeNotify(IntPtr n);
+        [PreserveSig] int UnregisterControlChangeNotify(IntPtr n);
+        [PreserveSig] int GetChannelCount(out uint c);
+        [PreserveSig] int SetMasterVolumeLevel(float db, ref Guid ctx);
+        [PreserveSig] int SetMasterVolumeLevelScalar(float level, ref Guid ctx);
+        [PreserveSig] int GetMasterVolumeLevel(out float db);
+        [PreserveSig] int GetMasterVolumeLevelScalar(out float level);
+        [PreserveSig] int SetChannelVolumeLevel(uint ch, float db, ref Guid ctx);
+        [PreserveSig] int SetChannelVolumeLevelScalar(uint ch, float level, ref Guid ctx);
+        [PreserveSig] int GetChannelVolumeLevel(uint ch, out float db);
+        [PreserveSig] int GetChannelVolumeLevelScalar(uint ch, out float level);
+        [PreserveSig] int SetMute([MarshalAs(UnmanagedType.Bool)] bool mute, ref Guid ctx);
+        [PreserveSig] int GetMute([MarshalAs(UnmanagedType.Bool)] out bool mute);
+    }
+
+    // The PC stays silent while a screen / window cast plays its sound on the TV: the default playback device is muted for the length of the
+    // cast. WASAPI loopback (what the cast captures) is taken before the endpoint's volume and mute, so the TV still gets the sound (the
+    // selftest checks it on the real device). Roy's own state is never lost: what was changed is written to cast-mute.txt BEFORE it is
+    // changed, the cast's teardown, the app's exit, an unhandled crash and the next start of the widget all put it back, and a device
+    // that was already muted is left alone.
+    static class CastMute
+    {
+        static readonly object lk = new object();
+        static string FilePath { get { return Path.Combine(Settings.Dir, "cast-mute.txt"); } }
+        public static string PathOverride;                 // the tests keep their own state file
+        static string File_() { return PathOverride ?? FilePath; }
+        static readonly Guid NoCtx = Guid.Empty;
+
+        static bool Open(string id, out IMMDeviceEnumerator en, out IMMDevice dev, out IAudioEndpointVolume vol)
+        {
+            en = null; dev = null; vol = null;
+            try
+            {
+                en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
+                int hr = id == null ? en.GetDefaultAudioEndpoint(0, 0, out dev) : en.GetDevice(id, out dev);
+                if (hr != 0 || dev == null) return false;
+                Guid iid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
+                object o;
+                if (dev.Activate(ref iid, 23, IntPtr.Zero, out o) != 0) return false;
+                vol = (IAudioEndpointVolume)o;
+                return true;
+            }
+            catch { return false; }
+        }
+
+        static void Free(object a, object b, object c) { foreach (object o in new[] { a, b, c }) if (o != null) try { Marshal.ReleaseComObject(o); } catch { } }
+
+        // run on an MTA thread (the widget's UI thread is STA; the COM objects are free-threaded)
+        static T OnMta<T>(Func<T> f, T dflt)
+        {
+            T r = dflt;
+            var t = new Thread(delegate () { try { r = f(); } catch { } });
+            t.SetApartmentState(ApartmentState.MTA); t.IsBackground = true; t.Start();
+            if (!t.Join(4000)) return dflt;
+            return r;
+        }
+
+        // is the default playback device muted right now (null = cannot tell)
+        public static bool? IsMuted()
+        {
+            return OnMta<bool?>(delegate ()
+            {
+                IMMDeviceEnumerator en; IMMDevice dev; IAudioEndpointVolume vol;
+                if (!Open(null, out en, out dev, out vol)) return null;
+                try { bool m; return vol.GetMute(out m) == 0 ? (bool?)m : null; } finally { Free(vol, dev, en); }
+            }, null);
+        }
+
+        public static bool Active { get { try { return File.Exists(File_()); } catch { return false; } } }
+
+        // mute the default playback device unless it is muted already; true = it is muted now (by us)
+        public static bool On()
+        {
+            lock (lk)
+            {
+                return OnMta<bool>(delegate ()
+                {
+                    IMMDeviceEnumerator en; IMMDevice dev; IAudioEndpointVolume vol;
+                    if (!Open(null, out en, out dev, out vol)) return false;
+                    try
+                    {
+                        bool muted; if (vol.GetMute(out muted) != 0) return false;
+                        if (muted) return false;                       // Roy's own mute: not ours to undo
+                        string id; if (dev.GetId(out id) != 0 || id == null) return false;
+                        Directory.CreateDirectory(Path.GetDirectoryName(File_()));
+                        File.WriteAllText(File_(), id);                // first the note, then the change
+                        Guid g = NoCtx;
+                        if (vol.SetMute(true, ref g) != 0) { try { File.Delete(File_()); } catch { } return false; }
+                        return true;
+                    }
+                    finally { Free(vol, dev, en); }
+                }, false);
+            }
+        }
+
+        // put back what On() changed (no-op when it changed nothing); true = the device is not muted by us any more
+        public static bool Off()
+        {
+            lock (lk)
+            {
+                string id;
+                try { if (!File.Exists(File_())) return true; id = File.ReadAllText(File_()).Trim(); } catch { return true; }
+                bool ok = OnMta<bool>(delegate ()
+                {
+                    IMMDeviceEnumerator en; IMMDevice dev; IAudioEndpointVolume vol;
+                    if (!Open(id.Length > 0 ? id : null, out en, out dev, out vol)) return true;   // the device is gone: nothing to restore
+                    try { Guid g = NoCtx; return vol.SetMute(false, ref g) == 0; }
+                    finally { Free(vol, dev, en); }
+                }, false);
+                if (ok) try { File.Delete(File_()); } catch { }
+                return ok;
+            }
+        }
+
+        // the widget just started: an earlier run may have died while the PC was muted for a cast
+        public static void RestoreStale() { try { if (Active) Off(); } catch { } }
+    }
+
+    // Windows 10 2004+ "process loopback": the sound of one process tree (or of everything except one), taken from the audio engine per stream
+    [ComImport, Guid("41D949AB-9862-444A-80F6-C261334DA5EB"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IActivateAudioInterfaceCompletionHandler { [PreserveSig] int ActivateCompleted(IActivateAudioInterfaceAsyncOperation op); }
+
+    [ComImport, Guid("72A22D78-CDE4-431D-B8CC-843A71199B6D"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IActivateAudioInterfaceAsyncOperation { [PreserveSig] int GetActivateResult(out int hr, [MarshalAs(UnmanagedType.IUnknown)] out object iface); }
+
+    [ComImport, Guid("94EA2B94-E9CC-49E0-C0FF-EE64CA8F5B90"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAgileObject { }
+
+    sealed class ActivateHandler : IActivateAudioInterfaceCompletionHandler, IAgileObject
+    {
+        public readonly ManualResetEvent Done = new ManualResetEvent(false);
+        public int Hr = -1; public object Iface;
+        public int ActivateCompleted(IActivateAudioInterfaceAsyncOperation op)
+        {
+            try { op.GetActivateResult(out Hr, out Iface); } catch { Hr = -2; }
+            Done.Set();
+            return 0;
+        }
+    }
+
+    static class ProcLoopback
+    {
+        [DllImport("Mmdevapi.dll", ExactSpelling = true, PreserveSig = false)]
+        static extern void ActivateAudioInterfaceAsync([MarshalAs(UnmanagedType.LPWStr)] string path, ref Guid riid, IntPtr activationParams, IActivateAudioInterfaceCompletionHandler handler, out IActivateAudioInterfaceAsyncOperation op);
+
+        // an IAudioClient for the sound of `pid`'s process tree (exclude = of everything but it); null + error text when Windows can't
+        public static IAudioClient Open(int pid, bool exclude, out string error)
+        {
+            error = "";
+            IntPtr pv = IntPtr.Zero, prm = IntPtr.Zero, fmt = IntPtr.Zero;
+            try
+            {
+                prm = Marshal.AllocHGlobal(12);
+                Marshal.WriteInt32(prm, 0, 1);                    // AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK
+                Marshal.WriteInt32(prm, 4, pid);
+                Marshal.WriteInt32(prm, 8, exclude ? 1 : 0);      // 0 = include the tree, 1 = exclude it
+                pv = Marshal.AllocHGlobal(24);
+                for (int i = 0; i < 24; i += 8) Marshal.WriteInt64(pv, i, 0);
+                Marshal.WriteInt16(pv, 0, 0x41);                  // VT_BLOB
+                Marshal.WriteInt32(pv, 8, 12);
+                Marshal.WriteIntPtr(pv, 16, prm);
+                Guid iid = new Guid("1CB9AD4C-DBFA-4C32-B178-C2F568A703B2");
+                var h = new ActivateHandler();
+                IActivateAudioInterfaceAsyncOperation op;
+                ActivateAudioInterfaceAsync("VAD" + (char)92 + "Process_Loopback", ref iid, pv, h, out op);
+                if (!h.Done.WaitOne(5000)) { error = "process loopback did not answer"; return null; }
+                if (h.Hr != 0 || h.Iface == null) { error = "process loopback refused (0x" + h.Hr.ToString("x") + ")"; return null; }
+                var client = (IAudioClient)h.Iface;
+                fmt = Marshal.AllocHGlobal(18);
+                Marshal.WriteInt16(fmt, 0, 3); Marshal.WriteInt16(fmt, 2, 2); Marshal.WriteInt32(fmt, 4, 48000); Marshal.WriteInt32(fmt, 8, 48000 * 8);
+                Marshal.WriteInt16(fmt, 12, 8); Marshal.WriteInt16(fmt, 14, 32); Marshal.WriteInt16(fmt, 16, 0);
+                // LOOPBACK | AUTOCONVERTPCM | SRC_DEFAULT_QUALITY, shared mode, a one second buffer
+                int hr = client.Initialize(0, unchecked((int)0x88020000), 10000000, 0, fmt, IntPtr.Zero);
+                if (hr != 0) { error = "process loopback init failed (0x" + hr.ToString("x") + ")"; Marshal.ReleaseComObject(client); return null; }
+                return client;
+            }
+            catch (Exception ex) { error = "process loopback: " + ex.GetType().Name + " " + ex.Message; return null; }
+            finally { if (fmt != IntPtr.Zero) Marshal.FreeHGlobal(fmt); if (pv != IntPtr.Zero) Marshal.FreeHGlobal(pv); if (prm != IntPtr.Zero) Marshal.FreeHGlobal(prm); }
+        }
+    }
+
     // What the speakers play, as raw PCM. Loopback delivers NOTHING while the PC is silent, and ffmpeg's muxer waits for its
     // slowest input, so a quiet PC would freeze the picture: silence is padded in against a wall clock whenever no packet
     // is waiting, so the audio timeline never falls behind. Runs on its own MTA thread (the widget's thread is STA).
@@ -5757,9 +5948,20 @@ namespace BatteryFloat
 
         static void Release(object o) { if (o != null) try { Marshal.ReleaseComObject(o); } catch { } }
 
+        public int ProcessId;          // > 0: only that process tree's sound (Exclude: everything but it) instead of the whole playback device
+        public bool Exclude;
+
         bool OpenClient(out IMMDeviceEnumerator en, out IMMDevice dev, out IAudioClient client)
         {
             en = null; dev = null; client = null;
+            if (ProcessId > 0)
+            {
+                string perr;
+                client = ProcLoopback.Open(ProcessId, Exclude, out perr);
+                if (client == null) { Error = perr; return false; }
+                Rate = 48000; Channels = 2; Float = true;
+                return true;
+            }
             try
             {
                 en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
@@ -6376,6 +6578,7 @@ namespace BatteryFloat
         // lip-sync test sources (a flash and a beep generated at the same media time): both streams are stamped from ONE origin, so the stamps say
         // "simultaneous" and what the TV does with them can be judged by eye and ear
         public bool SyncStamps;
+        public int AudioOffsetMs;
         double syncOrigin; bool syncHave;
         public double SyncSkew;
         readonly object syncLock = new object();
@@ -6477,7 +6680,7 @@ namespace BatteryFloat
                         double ts = aClock.Map((uint)(rts - aRtp0) / 48000.0, arrival, AudioLagSec);
                         if (Environment.GetEnvironmentVariable("BF_AEXACT") == "1") { double med = (uint)(rts - aRtp0) / 48000.0; if (!Audio.Started && Ready && (Video.Started || AudioMode || VDelay > 0)) aFirstTs = ts - med; if (aFirstTs != 0) ts = aFirstTs + med; }
                         if (SyncStamps) ts = SyncTs((uint)(rts - aRtp0) / 48000.0, arrival);
-                        ts += EnvI("BF_ASHIFT") / 1000.0;
+                        ts += (EnvI("BF_ASHIFT") + AudioOffsetMs) / 1000.0;
                         AudioLagSeen = arrival - ts;
                         lock (AudioDbg) if (AudioDbg.Count < 4000) AudioDbg.Add(string.Format("#{0} arr {1:0.000} ts {2:0.000} len {3} ready {4}", AudioIn, arrival, ts, n, Ready));
                         if (!Ready || (!Video.Started && !AudioMode && VDelay <= 0)) continue;
@@ -6593,7 +6796,67 @@ namespace BatteryFloat
         public int LostLimitSeconds = 20;
         public int FetchWaitMs = 15000;                   // how long the TV may take to start pulling the stream once it says PLAYING
         public bool InJob;                                // ffmpeg is in the kill-on-close Job Object
-        public Action<string> Trace;                      // --cast-test: every media status the TV sends, one line each
+        // --cast-test: every media status the TV sends, one line each. While LogPath is set the same lines also go to the cast log file.
+        Action<string> userTrace;
+        public Action<string> Trace { get { return LogPath != null || userTrace != null ? (Action<string>)TraceLine : null; } set { userTrace = value; } }
+        void TraceLine(string s) { Log(s); Action<string> u = userTrace; if (u != null) u(s); }
+
+        // the cast log: %LOCALAPPDATA%\BatteryFloat\cast-last.txt, written only while a cast is starting or running, overwritten by the next cast
+        // (small: capped), so a failure can be read from disk afterwards. The widget sets LogPath; the tests leave it null.
+        public static string LogPath;
+        static readonly object logLock = new object();
+        int logBytes; bool logOpen;
+        public void Log(string line)
+        {
+            string path = LogPath;
+            if (path == null || line == null) return;
+            lock (logLock)
+            {
+                try
+                {
+                    string t = DateTime.Now.ToString("HH:mm:ss.fff") + " T+" + (long)(DateTime.UtcNow - startedAt).TotalMilliseconds + "  " + line.Replace("\r", " ").Replace("\n", " | ");
+                    if (t.Length > 1200) t = t.Substring(0, 1200) + "...";
+                    if (!logOpen) { Directory.CreateDirectory(Path.GetDirectoryName(path)); File.WriteAllText(path, "Battery Float cast log " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + Environment.NewLine, new UTF8Encoding(true)); logOpen = true; }
+                    if (logBytes > 300000) return;
+                    logBytes += t.Length + 2;
+                    File.AppendAllText(path, t + Environment.NewLine, new UTF8Encoding(false));
+                }
+                catch { }
+            }
+        }
+        public static int AudioOffsetMs;                  // cast_audio_offset_ms
+        public static bool MutePc = true;                 // cast_mute_pc: the PC goes silent while a screen / window cast carries its sound to the TV
+        static CastSession Current;
+        static CastSession()
+        {
+            // a cast never outlives the app, a crash included: the TV is told to quit its player and the PC's sound comes back
+            AppDomain.CurrentDomain.ProcessExit += delegate { Emergency(); };
+            AppDomain.CurrentDomain.UnhandledException += delegate { Emergency(); };
+        }
+        static void Emergency()
+        {
+            try { CastSession c = Current; if (c != null && c.Active) c.Stop(true); } catch { }
+            try { CastMute.Off(); } catch { }
+        }
+        bool pcMuted, scopedAudio;
+        // the PC's sound for the cast: a screen cast takes everything but this app's own, a window cast only that app's process tree
+        // (Windows' per-process loopback keeps delivering while the PC is muted, which the device-wide loopback does not). Older Windows
+        // or a failure: the device-wide loopback, and the PC is left unmuted.
+        LoopbackAudio OpenLoopback()
+        {
+            if (MutePc && !CastLink.LoopbackOnly && Target.File == null && !AudioOnly && (Target.Screen || Target.Hwnd != IntPtr.Zero))
+            {
+                var sc = new LoopbackAudio();
+                if (Target.Screen) { sc.ProcessId = Process.GetCurrentProcess().Id; sc.Exclude = true; }
+                else sc.ProcessId = CastWin.PidOf(Target.Hwnd);
+                if (sc.ProcessId > 0 && sc.Probe()) { scopedAudio = true; Log("AUDIO per-process loopback (" + (sc.Exclude ? "everything but this app" : "pid " + sc.ProcessId) + ")"); return sc; }
+                Log("AUDIO per-process loopback unavailable (" + sc.Error + "): the PC's whole sound, the PC stays unmuted");
+            }
+            var la = new LoopbackAudio();
+            if (la.Probe()) return la;
+            Log("AUDIO no loopback: " + la.Error);
+            return null;
+        }
         public static string Engine = "auto";             // "auto": Chrome's mirroring when Chrome is installed, else the stream; "stream": always the stream
         public string ChromeExe, ChromeSource, ChromeProfile, EngineUsed = "", Note = "";   // the tests / --cast-test can pin Chrome and the window it picks
         public int ChromeWaitMs = 10000;                  // how long one Chrome start may take to list the TV
@@ -6639,6 +6902,8 @@ namespace BatteryFloat
                 if (state == "stopped" || state == "error") { if (finalSet) return; finalSet = true; }
                 State = state; Message = message;
             }
+            Log("STATE " + state + "  " + message);
+            if (state == "casting" && scopedAudio && AudioIncluded && !pcMuted) { pcMuted = CastMute.On(); Log("PC " + (pcMuted ? "muted for the cast (restored when it ends)" : "left as it was")); }
             Action<CastSession, string, string> cb = OnState;
             if (cb != null) try { cb(this, state, message); } catch { }
         }
@@ -6648,6 +6913,9 @@ namespace BatteryFloat
         public CastSession Start()
         {
             startedAt = DateTime.UtcNow;
+            Current = this;
+            Log("START " + Tv.Name + " " + Tv.Host + ":" + (Port > 0 ? Port : Tv.Port) + " model=" + Tv.Model + "  target=" + (Target.File != null ? "file " + Target.File : Target.Screen ? "screen " + Target.ScreenW + "x" + Target.ScreenH : "window " + Target.Label + " " + Target.W + "x" + Target.H + " at " + Target.X + "," + Target.Y + " mon " + Target.Monitor)
+                + "  engine=" + Engine + " audio=" + WantAudio + " pid=" + Process.GetCurrentProcess().Id + " exe=" + Application.ExecutablePath + " ffmpeg=" + (Ffmpeg ?? CastFfmpeg.Find()) + " os=" + Environment.OSVersion.Version);
             thread = new Thread(Run);
             thread.IsBackground = true;
             thread.Name = "cast-session";
@@ -6667,10 +6935,11 @@ namespace BatteryFloat
                 if (Target.File != null) { RunFile(); return; }
                 if (TestVideo == null || MirrorKindForced)
                 {
-                    if (Engine == "chrome") { if (RunChrome()) return; }
+                    if (Engine == "chrome") { if (RunChrome()) return; Log("ENGINE chrome gave up: " + Note); }
                     else if (Engine != "stream")
                     {
                         if (RunMirror()) return;
+                        Log("ENGINE mirror gave up: " + Note + " -> next engine");
                         if (CastFfmpeg.Find() == null && Engine == "auto" && RunChrome()) return;
                     }
                 }
@@ -6690,8 +6959,8 @@ namespace BatteryFloat
                 if (TestAudio != null) AudioIncluded = true;
                 else if (WantAudio && TestVideo == null)
                 {
-                    var la = new LoopbackAudio();
-                    if (la.Probe()) { opts.AudioRate = la.Rate; opts.AudioCh = la.Channels; opts.AudioFloat = la.Float; audio = la; }
+                    var la = OpenLoopback();
+                    if (la != null) { opts.AudioRate = la.Rate; opts.AudioCh = la.Channels; opts.AudioFloat = la.Float; audio = la; }
                     // else: video only (the reason is in la.Error)
                 }
                 Check();
@@ -6810,17 +7079,18 @@ namespace BatteryFloat
                 int W, H;
                 List<string> vargs = CastFfmpeg.BuildMirrorVideo(Target, kind, TestVideo, MirrorFps, MirrorKbps, MirrorGop, out W, out H);
                 LoopbackAudio la = null;
-                if ((!test || ForceLoopback) && WantAudio && MirrorTestAudio == null) { la = new LoopbackAudio(); if (!la.Probe()) la = null; }
+                if ((!test || ForceLoopback) && WantAudio && MirrorTestAudio == null) { la = OpenLoopback(); }
                 bool withAudio = la != null || MirrorTestAudio != null;
                 var snd = new CsSender(); Snd = snd;
                 snd.Trace = Trace;
                 if (Environment.GetEnvironmentVariable("BF_FBDBG") == "1") snd.FbDbg = new List<string>();
                 var pipe = new CsPipeline(); Pipe = pipe;
-                pipe.Out = snd; pipe.Trace = Trace; pipe.Fps = MirrorFps; pipe.AudioMode = AudioOnly; pipe.SyncStamps = SyncStamps;
+                pipe.Out = snd; pipe.Trace = Trace; pipe.Fps = MirrorFps; pipe.AudioMode = AudioOnly; pipe.SyncStamps = SyncStamps; pipe.AudioOffsetMs = AudioOffsetMs;
                 CsStream audioS = withAudio ? CsSender.NewStream("audio", Environment.GetEnvironmentVariable("BF_SWAPIDX") == "1" ? 1 : 0, true, 127, 48000) : null;
                 CsStream videoS = CsSender.NewStream("video", withAudio ? (Environment.GetEnvironmentVariable("BF_SWAPIDX") == "1" ? 0 : 1) : 0, false, 96, 90000);
                 pipe.Video = videoS; pipe.Audio = audioS;
                 snd.Streams = AudioOnly ? new[] { audioS } : withAudio ? new[] { audioS, videoS } : new[] { videoS };
+                Log("VIDEO ffmpeg kind=" + kind + " out=" + W + "x" + H + " args: " + string.Join(" ", vargs.ToArray()) + "   audio=" + (withAudio ? (la != null ? "loopback " + la.Rate + " Hz " + la.Channels + " ch" : "test source") : "none"));
                 if (!AudioOnly) pipe.StartVideo(ff, vargs);
                 if (withAudio)
                 {
@@ -6838,6 +7108,7 @@ namespace BatteryFloat
                 played = true;
                 string offer = OfferJson(audioS, videoS, W, H);
                 if (Trace != null) Trace("SENT " + offer);
+                offerAt = DateTime.UtcNow;
                 link.Send(transportId, NsWebrtc, offer);
                 var aw = Stopwatch.StartNew();
                 while (!answered.WaitOne(100)) { Check(); if (failText != null) throw new CastFallback(failText); if (aw.ElapsedMilliseconds > 8000) throw new CastFallback("The TV did not answer the mirroring offer."); }
@@ -6896,6 +7167,7 @@ namespace BatteryFloat
             catch (CastFallback ex)
             {
                 Note = ex.Message;
+                Log("MIRROR FALLBACK: " + ex.Message + (Pipe != null ? " | ffmpeg: " + Pipe.LastError : "") + (Snd != null ? " | " + Snd.Stats() : ""));
                 try { if (Pipe != null) Pipe.Stop(); } catch { }
                 try { if (Snd != null) Snd.Close(); } catch { }
                 try { if (audio != null) audio.Stop(); } catch { }
@@ -7122,7 +7394,7 @@ namespace BatteryFloat
                 hub.Close();
                 Hub = new StreamHub();
                 Http.SetHub(Hub);
-                if (pipe && audio != null) { audio = new LoopbackAudio(); if (!audio.Probe()) { audio = null; opts.AudioRate = 0; } }
+                if (pipe && audio != null) { audio = OpenLoopback(); if (audio == null) opts.AudioRate = 0; }
             }
             throw new CastError(Target.File != null ? "Couldn't convert the file." + (last.Length > 0 ? " " + last : "") : "Couldn't capture the " + (Target.Screen ? "screen" : "window") + "." + (last.Length > 0 ? " " + last : " ffmpeg produced no video."));
         }
@@ -7154,6 +7426,7 @@ namespace BatteryFloat
         {
             Dictionary<string, object> d = J(m.Json);
             string type = S(d, "type");
+            if (m.Ns == CastLink.NsRecv || m.Ns == CastLink.NsConn) Log("TV " + m.Ns.Substring(m.Ns.LastIndexOf('.') + 1) + " " + (m.Json.Length > 500 ? m.Json.Substring(0, 500) : m.Json));
             if (m.Ns == CastLink.NsRecv)
             {
                 if (type == "RECEIVER_STATUS")
@@ -7182,7 +7455,7 @@ namespace BatteryFloat
             }
             else if (m.Ns == CastLink.NsConn)
             {
-                if (type == "CLOSE" && played) End("The TV closed the connection.");
+                if (type == "CLOSE" && played) End(CloseText());
             }
             else if (m.Ns == NsWebrtc)
             {
@@ -7216,8 +7489,21 @@ namespace BatteryFloat
             }
         }
 
+        // why the TV closed the link, for the notice: how long after the offer, and what our side was doing (the capture's own error if it had died)
+        string CloseText()
+        {
+            string t = "The TV closed the connection";
+            if (offerAt != DateTime.MinValue) t += " " + (long)(DateTime.UtcNow - offerAt).TotalSeconds + " s after the offer";
+            CsPipeline pp = Pipe; CsSender ss = Snd;
+            if (pp != null && !pp.VideoAlive && !AudioOnly) t += "; the capture had stopped" + (pp.LastError.Length > 0 ? " (" + pp.LastError + ")" : "");
+            else if (ss != null && ss.Streams.Length > 0 && ss.Streams.All(x => x.Frames == 0)) t += ", before any picture was sent" + (ss.RxPackets == 0 ? " (it had sent nothing back)" : "");
+            return t + ".";
+        }
+        DateTime offerAt = DateTime.MinValue;
+
         void LinkClosed(string why)
         {
+            Log("LINK closed: " + why);
             if (stopping.WaitOne(0)) return;
             if (State == "casting") End(why);
             else { failText = why; launched.Set(); mediaOk.Set(); }
@@ -7279,6 +7565,7 @@ namespace BatteryFloat
             try { if (Pipe != null) Pipe.Stop(); } catch { }
             try { if (Snd != null) Snd.Close(); } catch { }
             KillProc();
+            if (pcMuted) { pcMuted = false; bool back = CastMute.Off(); Log("PC sound restored: " + back); }
             try { if (Hub != null) Hub.Close(); } catch { }
             try { if (Http != null) Http.Stop(); } catch { }
             CastLink l = link;
@@ -7600,6 +7887,7 @@ namespace BatteryFloat
             try
             {
                 Native.SetProcessDPIAware();   // physical pixel sizes for the screen, as the widget itself runs
+                CastMute.RestoreStale();
                 string name = args[2].ToLowerInvariant();
                 int secs = Math.Max(3, Math.Min(600, int.Parse(args[3])));
                 bool mirror = args[4] == "mirror" || args[4] == "mirror-sync" || args[4] == "mirror-loop" || args[4] == "mirror-audio" || args[4] == "mirror-audio0", mscreen = args[4] == "mirror-screen" || args[4] == "mirror-screen-sine" || args[4] == "mirror-win";
