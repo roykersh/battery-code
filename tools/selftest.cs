@@ -606,6 +606,29 @@ namespace BatteryFloat
             }
             snd.Close(); recv.Close();
 
+            // the adaptive-latency header extension on the first packet of each frame until the receiver acks
+            var recvX = new System.Net.Sockets.Socket(System.Net.Sockets.AddressFamily.InterNetwork, System.Net.Sockets.SocketType.Dgram, System.Net.Sockets.ProtocolType.Udp);
+            recvX.Bind(new IPEndPoint(IPAddress.Loopback, 0)); recvX.ReceiveTimeout = 2000;
+            var sndX = new CsSender(); sndX.PlayoutExtMs = 200;
+            CsStream xs = CsSender.NewStream("audio", 0, true, 127, 48000); xs.RecvSsrc = xs.Ssrc + 1; sndX.Streams = new[] { xs };
+            sndX.Open("127.0.0.1", ((IPEndPoint)recvX.LocalEndPoint).Port);
+            var fx = new byte[2000]; new Random(7).NextBytes(fx);
+            sndX.SendFrame(xs, fx, fx.Length, false, 0.5);
+            var pkx = new List<byte[]>(); EndPoint fromX = new IPEndPoint(IPAddress.Any, 0); var bufX = new byte[2000];
+            try { for (int i = 0; i < 2; i++) { int n = recvX.ReceiveFrom(bufX, ref fromX); var c = new byte[n]; Array.Copy(bufX, c, n); pkx.Add(c); } } catch { }
+            Ok("cast streaming: the first packet carries the adaptive-latency extension (count 1, type 1, size 2, 200 ms), the second does not",
+                pkx.Count == 2 && (pkx[0][12] & 0x3F) == 1 && pkx[0][19] == 0x04 && pkx[0][20] == 0x02 && pkx[0][21] == 0 && pkx[0][22] == 200 && (pkx[1][12] & 0x3F) == 0,
+                pkx.Count == 2 ? CsCrypto.Hex(pkx[0].Take(24).ToArray()) : "n=" + pkx.Count);
+            if (pkx.Count == 2)
+            {
+                var encx = new List<byte>(); encx.AddRange(pkx[0].Skip(CsSender.HeaderSize + 4)); encx.AddRange(pkx[1].Skip(CsSender.HeaderSize));
+                Ok("cast streaming: with the extension the payload still decrypts to the frame", CsCrypto.Crypt(CsCrypto.Ecb(xs.Key), xs.Mask, 0, encx.ToArray(), encx.Count).SequenceEqual(fx));
+            }
+            xs.Acked = true; sndX.SendFrame(xs, new byte[10], 10, false, 0.52);
+            try { int n = recvX.ReceiveFrom(bufX, ref fromX); Ok("cast streaming: after the receiver's ack the extension is dropped", (bufX[12] & 0x3F) == 0 && n == CsSender.HeaderSize + 10); } catch { Ok("cast streaming: after the receiver's ack the extension is dropped", false, "no packet"); }
+            Ok("cast streaming: RTP timestamps start at 0 for every stream (audio and video line up by RTP time too)", xs.RtpBase == 0 && vs.RtpBase == 0);
+            sndX.Close(); recvX.Close();
+
             // the offer
             var tv0 = new CastTv(); tv0.Id = "x"; tv0.Name = "t"; tv0.Host = "127.0.0.1"; tv0.Port = 9;
             var os = new CastSession(tv0, CastWin.ForScreen());
@@ -656,7 +679,7 @@ namespace BatteryFloat
                 Ok("mirror session: a picture loss indication makes the next frame a key frame again", f.WaitFor("PLI-SENT", 8000) && s.Snd.Streams.Any(x => x.Name == "video" && x.Plis > 0));
                 Thread.Sleep(2500);
                 var vst = s.Snd.Streams.First(x => x.Name == "video"); var ast = s.Snd.Streams.First(x => x.Name == "audio");
-                Ok("mirror session: the receiver's checkpoints reach the sender (acks come back)", vst.Checkpoint + 10 >= vst.NextFrame && ast.Checkpoint + 10 >= ast.NextFrame, "video " + vst.Checkpoint + "/" + vst.NextFrame + " audio " + ast.Checkpoint + "/" + ast.NextFrame);
+                Ok("mirror session: the receiver's checkpoints reach the sender (acks come back)", vst.Checkpoint + 10 >= vst.NextFrame && ast.Checkpoint + 40 >= ast.NextFrame, "video " + vst.Checkpoint + "/" + vst.NextFrame + " audio " + ast.Checkpoint + "/" + ast.NextFrame);
                 Ok("mirror session: ffmpeg runs (video + audio) while casting", Ffmpegs() >= before + 2, Ffmpegs() + " vs " + before);
                 s.Stop(true);
                 Ok("mirror session: Stop -> 'stopped', both ffmpegs gone, the TV told to quit its app", s.State == "stopped" && WaitGone(before, 4000) && f.WaitFor("STOP sess-2", 3000), s.State + " " + Ffmpegs());

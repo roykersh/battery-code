@@ -6004,6 +6004,7 @@ namespace BatteryFloat
         public int PlayN; public double PlaySum, PlayMax = -9999, PlayMin = 9999;
         public readonly List<int> PlayLog = new List<int>();
         public uint Checkpoint;
+        public volatile bool Acked;
         public int ReceiverDelay;
         public long LastRetx;      // stopwatch ms of the last retransmit of anything
     }
@@ -6034,6 +6035,9 @@ namespace BatteryFloat
         static double PaceMsv;
         Thread srThread, rxThread;
         static readonly Random rnd = new Random();
+        static uint SharedBase; static bool SharedBaseSet;
+        // adaptive-latency header extension (Chrome sends it on the first frames of each stream until the receiver acks): delay in ms, 0 = off
+        public int PlayoutExtMs = Environment.GetEnvironmentVariable("BF_PDEXT") == "1" ? 200 : 0;
 
         public double Now { get { return clock.Elapsed.TotalSeconds; } }
 
@@ -6046,7 +6050,16 @@ namespace BatteryFloat
             lock (rnd) s.Ssrc = (uint)(audio ? rnd.Next(1, 50001) : rnd.Next(50001, 100001));
             s.Key = RandomBytes(16); s.Mask = RandomBytes(16);
             s.Ecb = CsCrypto.Ecb(s.Key);
-            lock (rnd) { s.RtpBase = (uint)rnd.Next(); s.Seq = (ushort)rnd.Next(0, 65536); }
+            lock (rnd)
+            {
+                // RTP timestamp origin: 0 for both streams by default (a receiver that lines audio up with video by RTP time, not only by the
+                // sender reports, then sees them aligned). BF_RTPBASE=rand: independent random origins; shared: one random origin for both.
+                string bm = Environment.GetEnvironmentVariable("BF_RTPBASE");
+                if (bm == "rand") s.RtpBase = (uint)rnd.Next();
+                else if (bm == "shared") { if (!SharedBaseSet) { SharedBase = (uint)rnd.Next(); SharedBaseSet = true; } s.RtpBase = SharedBase; }
+                else s.RtpBase = 0;
+                s.Seq = (ushort)rnd.Next(0, 65536);
+            }
             return s;
         }
 
@@ -6086,25 +6099,28 @@ namespace BatteryFloat
                 uint ts = RtpAt(s, captureSec);
                 if (s.Name == "audio") lock (FrameDbg) if (FrameDbg.Count < 3000) FrameDbg.Add(string.Format("fid {0} cap {1:0.000} now {2:0.000} len {3} ts {4}", fid, captureSec, Now, len, ts));
                 byte[] enc = CsCrypto.Crypt(s.Ecb, s.Mask, fid, data, len);
-                int maxPayload = MaxPacket - HeaderSize;
+                bool ext = PlayoutExtMs > 0 && !s.Acked;
+                int maxPayload = MaxPacket - HeaderSize - (PlayoutExtMs > 0 ? 4 : 0);
                 int n = Math.Max(1, (len + maxPayload - 1) / maxPayload);
                 var pk = new byte[n][];
                 for (int i = 0; i < n; i++)
                 {
                     int off = i * maxPayload, c = Math.Min(maxPayload, len - off);
-                    var p = new byte[HeaderSize + Math.Max(0, c)];
+                    int xl = ext && i == 0 ? 4 : 0;
+                    var p = new byte[HeaderSize + xl + Math.Max(0, c)];
                     p[0] = 0x80;
                     p[1] = (byte)((i == n - 1 ? 0x80 : 0) | s.PayloadType);
                     ushort sq = unchecked(s.Seq++);
                     p[2] = (byte)(sq >> 8); p[3] = (byte)sq;
                     p[4] = (byte)(ts >> 24); p[5] = (byte)(ts >> 16); p[6] = (byte)(ts >> 8); p[7] = (byte)ts;
                     p[8] = (byte)(s.Ssrc >> 24); p[9] = (byte)(s.Ssrc >> 16); p[10] = (byte)(s.Ssrc >> 8); p[11] = (byte)s.Ssrc;
-                    p[12] = (byte)((key ? 0x80 : 0) | 0x40);       // key frame, has a reference frame id, no extensions
+                    p[12] = (byte)((key ? 0x80 : 0) | 0x40 | (xl > 0 ? 1 : 0));       // key frame, has a reference frame id, extension count
                     p[13] = (byte)fid;
                     p[14] = (byte)(i >> 8); p[15] = (byte)i;
                     p[16] = (byte)((n - 1) >> 8); p[17] = (byte)(n - 1);
                     p[18] = (byte)refId;
-                    if (c > 0) System.Buffer.BlockCopy(enc, off, p, HeaderSize, c);
+                    if (xl > 0) { p[19] = 0x04; p[20] = 0x02; p[21] = (byte)(PlayoutExtMs >> 8); p[22] = (byte)PlayoutExtMs; }   // type 1 << 10 | size 2, then the delay in ms
+                    if (c > 0) System.Buffer.BlockCopy(enc, off, p, HeaderSize + xl, c);
                     pk[i] = p;
                 }
                 s.Sent[fid] = pk;
@@ -6115,7 +6131,7 @@ namespace BatteryFloat
                 for (int i = 0; i < n; i++)
                 {
                     Raw(pk[i]);
-                    s.Packets++; s.Octets += pk[i].Length - HeaderSize;
+                    s.Packets++; s.Octets += pk[i].Length - HeaderSize - (ext && i == 0 ? 4 : 0);
                     if (n > 24 && i % PaceN == PaceN - 1)   // pacing: about 8 packets (11 kB) per 0.25 ms = 350 Mbit/s at most, spread large frames out
                     {
                         long until = t0 + (long)((i + 1) / PaceN * PaceSec * Stopwatch.Frequency);
@@ -6246,6 +6262,7 @@ namespace BatteryFloat
             if (s.Name == "audio") { var hx = new StringBuilder(); for (int z = p - 4; z < Math.Min(end, p + 60); z++) hx.Append(b[z].ToString("x2")); LastAudioFb = hx.ToString(); }
             int ck = b[p + 12], loss = b[p + 13], delay = (b[p + 14] << 8) | b[p + 15];
             s.ReceiverDelay = delay;
+            if (ck != 0xFF) s.Acked = true;
             uint maxSent = s.NextFrame == 0 ? 0 : s.NextFrame - 1;
             uint ckFull = maxSent - ((maxSent - (uint)ck) & 0xFF);
             s.Checkpoint = ckFull;
