@@ -258,6 +258,11 @@ class Conn:
                         problems.append("audio.%s" % k)
         say("OFFER", "streams=%d" % len(streams), "BAD " + ",".join(problems) if problems else "ok",
             " ".join("%s/%s/pt%s/delay%s" % (s_.get("type"), s_.get("codecName"), s_.get("rtpPayloadType"), s_.get("targetDelay")) for s_ in streams))
+        for st in streams:
+            if st.get("type") == "video_source" and ((self.args.max_kbps and int(st.get("maxBitRate", 0)) > self.args.max_kbps * 1000) or (self.args.max_fps and int(str(st.get("maxFrameRate", "0")).split("/")[0]) > self.args.max_fps)):
+                say("OFFER", "REFUSED", "maxBitRate %s maxFrameRate %s" % (st.get("maxBitRate"), st.get("maxFrameRate")))
+                self.send(dst, src, NS_WEBRTC, {"type": "ANSWER", "seqNum": p.get("seqNum"), "result": "error", "error": {"description": "unsupported offer"}})
+                return
         rx = MirrorRx(self, streams, self.args)
         self.mirror_rx = rx
         self.send(dst, src, NS_WEBRTC, {"type": "ANSWER", "seqNum": p.get("seqNum"), "result": "ok", "answer": {
@@ -489,6 +494,8 @@ def main():
     ap.add_argument("--duration", type=float, default=120.0, help="the duration the fake TV reports for a LOADed file (seconds)")
     ap.add_argument("--no-fetch", action="store_true", help="answer PLAYING but never pull the stream (a firewall in the way)")
     ap.add_argument("--mirror", action="store_true", help="accept Chrome Mirroring (0F5096E8): OFFER / ANSWER and the UDP stream")
+    ap.add_argument("--max-kbps", type=int, default=0, help="refuse a mirroring OFFER whose video maxBitRate is above this (kbit/s)")
+    ap.add_argument("--max-fps", type=int, default=0, help="refuse a mirroring OFFER whose video maxFrameRate is above this")
     ap.add_argument("--drop-packet", type=int, default=0, help="drop the Nth video packet once")
     ap.add_argument("--pli-after", type=float, default=0, help="seconds after the OFFER to send a picture loss indication")
     args = ap.parse_args()

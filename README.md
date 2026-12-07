@@ -111,13 +111,41 @@ cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
     (same stream and OFFER; a gap of about half a second, then a key frame). A minimized window keeps its last picture; a closed window ends
     the cast ("The captured window closed."). The log has `FOLLOW window ... -> ...` lines. Tests: `window geometry` (10 window cases incl.
     1280x720, 900x700, 600x900, maximized on a 125% display, off-screen, second monitor, run through the real ffmpeg filter chain) and `follow`.
+  - *Picture quality (1080p60).* A screen / window cast is **1920x1080 at 60 fps, H.264 Main level 4.2, 14 Mbit/s** by default
+    (`cast_quality=quality`; the TV's own answer says its display is 1920x1080 at 60 Hz). `cast_quality=balanced` is 30 fps / 8 Mbit/s,
+    `safe` 30 fps / 5 Mbit/s level 4.0 (what it was before); `cast_fps` (15..60) and `cast_kbps` (1000..40000) override the preset's numbers,
+    `cast_encoder` (auto, x264, qsv-hw, qsv-sw, nvenc, amf) pins the encoder. All read at every cast start. **It is not the source's pixels:**
+    a screen is captured at its own resolution (2880x1800 here), scaled to fit 1920x1080 (bars where the shape differs) and encoded lossy;
+    at 14 Mbit/s that is clean for video and games, text is slightly softer than on the laptop. A file the TV plays itself (*direct*) is the
+    source untouched; *remux* copies the picture untouched (any size / frame rate); only *convert* re-encodes (see below).
+    - *Encoder.* `CastMirrorEnc.Pick` probes the real screen for 3.5 s per candidate (nvenc, Quick Sync on the GPU, amf, Quick Sync through RAM)
+      and takes the first that delivers the frame rate, else x264; the answer and what each candidate did are in `cast-encoder.txt` (14 days).
+      The old probe had cached x264 on this laptop; the new one picks **Quick Sync (qsv-hw)**: measured here (Intel Arc 140T, Core Ultra 9 285H,
+      real screen, 6 s at 1080p60 14 Mbit/s): qsv-hw 362 frames, CPU 3.2 s = 54 % of one core; x264 ultrafast 362 frames, CPU 9.6 s = 160 %
+      of one core (about 10 % of the whole CPU). Both keep 60 fps; `tools\enc_bench.py` repeats it (frame gaps p99 about 45 ms for both).
+    - *Falls back by itself.* A TV that refuses the offer, a hardware encoder that fails, or a capture that does not start -> the same cast one
+      step lower (hardware -> x264; 60 fps/14 -> 30 fps/8 -> 30 fps/5 Mbit/s level 4.0), the notice says what was dropped. While casting, every
+      3 s the frames really coming out of the encoder and the share of packets the TV asked for again are looked at: below 80 % of 60 fps or
+      over 12 % re-sent, twice in a row -> 30 fps, 8 Mbit/s (the video restarts, the stream goes on, the notice says why).
+    - *At 60 fps:* RTP time stamps are on the 90 kHz clock from the capture time (the lag subtracted from a frame's arrival is now
+      `0.0267 + 1/fps` s, = 60 ms at 30 fps as measured before, 43 ms at 60 fps, +5 ms for Quick Sync: `tools\lag_probe.py video 8 x264 60 14000`),
+      one key frame a second, the send history keeps 120 frames (2 s), frame ids are 8 bit as before, the OFFER says maxFrameRate 60,
+      level avc1.4d002a and the real bit rate. Tests: `1080p60:` (60 fps sent, acked, no stall, valid H.264 level 4.2 at the fake receiver),
+      `step-down:`, `tiers:` (fake TV refusing 60 fps / above 6 Mbit/s).
+    - *Files.* Direct play and remux are untouched. Re-encoding (a codec the TV cannot play) keeps the size (capped at 1080p, never enlarged) and the
+      frame rate (no `-r`), x264 veryfast crf 18, up to 20 Mbit/s, High level 4.2; an HDR (PQ / HLG) picture is tone-mapped to SDR (zscale +
+      hable). `cast_hevc=try` offers an 8-bit HEVC file to the TV as it is (a refusal falls back to converting; 10-bit is always converted).
+      The TV's mirroring app lists aac, opus, h264, hevc, vp8 as media it can take (CAPABILITIES_RESPONSE, `remoting` 2); whether its media
+      player (CC1AD845) plays HEVC is not known until a real try (`tools\tv_quality.cmd hevc`).
+    - *Real-TV check:* `tools\tv_quality.cmd` (Roy's OK first, ~1.5 min): three 20 s runs of a 1080p60 test picture at 8 / 14 / 20 Mbit/s through
+      the same path; the log's `RESULT` line says how many frames the TV really played per second (its own event log), re-sent packets, acks.
   - *TV delay:* `cast_delay_ms` in `settings.ini` (default 200, 50..1000) is the target delay of both streams (`targetDelay` in the OFFER), read
     at every cast start (no widget restart); the cast log's first line shows it (`delay=`). Lower = less picture and sound delay, less
     buffer against Wi-Fi jitter (late packets are dropped, the picture stutters). Untested on the TV below 200. The widget's own `settings.ini`
     save now keeps the cast keys that differ from their default (`cast_engine`, `cast_mute_pc`, `cast_audio_offset_ms`, `cast_delay_ms`);
     before, saving the file dropped them.
   - *Sound delay trim:* `cast_audio_offset_ms` (default 0, -1000..1000, milliseconds added to the audio stamps; negative = sound earlier)
-    for a lip-sync that is off by a constant: calibrate with `tools	v_checks.cmd` (runs the same flash + beep at -150/-100/-50/0).
+    for a lip-sync that is off by a constant: calibrate with `tools\tv_checks.cmd` (runs the same flash + beep at -150/-100/-50/0).
   - *Sound sync, live.* While a screen / window cast runs on the built-in engine the bar's card has a **Sound sync** row: **-** moves the
     sound 20 ms earlier against the picture (**Shift**: 100 ms), **+** 20 ms later, with a readout (*sound -80 ms*), range +-800 ms. It
     applies to the next audio frames at once (the setting `cast_audio_offset_ms` is rewritten on every press, so the next cast starts there).

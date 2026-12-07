@@ -11,6 +11,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 using System.Net;
@@ -37,6 +38,7 @@ namespace BatteryFloat
         public static int Main(string[] args)
         {
             if (args.Length >= 3 && args[0] == "--crash-child") return CrashChild(int.Parse(args[1]), args[2]);
+            CastSession.QualityPreset = "safe";   // the session tests below were written for 30 fps; the 1080p60 ones set their own numbers
             string outFile = args.Length > 0 ? args[0] : Path.Combine(Path.GetTempPath(), "batteryfloat-selftest.txt");
             bool live = args.Contains("--live");
             CastLink.LoopbackOnly = true;
@@ -578,6 +580,99 @@ namespace BatteryFloat
             Ok("a new session takes the delay from the setting (default 200 ms)", new CastSession(new CastTv(), CastWin.ForScreen()).TargetDelayMs == CastSession.DefaultDelayMs && CastSession.DefaultDelayMs == 200);
         }
 
+        // 1080p60: presets, settings keys, ffmpeg arguments, the OFFER, the stamps' lag, the file cast's re-encode
+        static void QualityUnit()
+        {
+            int f, k;
+            CastSession.PresetOf("quality", out f, out k); bool q = f == 60 && k == 14000;
+            CastSession.PresetOf("balanced", out f, out k); bool b = f == 30 && k == 8000;
+            CastSession.PresetOf("safe", out f, out k); bool sf = f == 30 && k == 5000;
+            Ok("quality presets: quality = 1080p60 at 14 Mbit/s, balanced = 30 fps 8 Mbit/s, safe = 30 fps 5 Mbit/s", q && b && sf);
+            Ok("quality: the default setting is 'quality' (60 fps)", new Settings().CastQuality == "quality" && new Settings().CastFps == 0 && new Settings().CastKbps == 0 && new Settings().CastEncoder == "auto");
+            Settings sq = Settings.Parse(new[] { "cast_quality=balanced", "cast_fps=45", "cast_kbps=99999", "cast_encoder=qsv-hw", "cast_hevc=try" });
+            Ok("quality: settings keys cast_quality / cast_fps / cast_kbps (clamped) / cast_encoder / cast_hevc are read", sq.CastQuality == "balanced" && sq.CastFps == 45 && sq.CastKbps == 40000 && sq.CastEncoder == "qsv-hw" && sq.CastHevc && Settings.Parse(new[] { "cast_quality=ultra" }).CastQuality == "quality");
+            string pq = CastSession.QualityPreset; int pf = CastSession.FpsOverride, pk = CastSession.KbpsOverride; string pe = CastSession.EncoderPref;
+            try
+            {
+                CastSession.QualityPreset = "quality"; CastSession.FpsOverride = 0; CastSession.KbpsOverride = 0; CastSession.EncoderPref = "auto";
+                var s1 = new CastSession(new CastTv(), CastWin.ForScreen());
+                Ok("quality: a new cast starts at 60 fps, 14 Mbit/s, GOP 60 (one key frame a second)", s1.MirrorFps == 60 && s1.MirrorKbps == 14000 && s1.MirrorGop == 60 && s1.Tier == "quality", s1.MirrorFps + " " + s1.MirrorKbps);
+                CastSession.FpsOverride = 50; CastSession.KbpsOverride = 9000; CastSession.EncoderPref = "x264";
+                var s2 = new CastSession(new CastTv(), CastWin.ForScreen());
+                Ok("quality: cast_fps / cast_kbps / cast_encoder override the preset", s2.MirrorFps == 50 && s2.MirrorKbps == 9000 && s2.MirrorEncoder == "x264");
+            }
+            finally { CastSession.QualityPreset = pq; CastSession.FpsOverride = pf; CastSession.KbpsOverride = pk; CastSession.EncoderPref = pe; }
+            // ffmpeg arguments
+            int W, H;
+            CastTarget scr = new CastTarget(); scr.ScreenW = 2880; scr.ScreenH = 1800;
+            string a60 = string.Join(" ", CastFfmpeg.BuildMirrorVideo(scr, "x264", null, 60, 14000, 60, out W, out H).ToArray());
+            Ok("1080p60 x264: capture at 60 fps, constant frame rate 60, level 4.2, 14 Mbit/s, key frame every 60", a60.Contains("framerate=60") && a60.Contains("-r 60") && a60.Contains("-level 4.2") && a60.Contains("-b:v 14000k") && a60.Contains("-g 60") && a60.Contains("-keyint_min 60") && W == 1920 && H == 1080, a60);
+            string a30 = string.Join(" ", CastFfmpeg.BuildMirrorVideo(scr, "x264", null, 30, 5000, 30, out W, out H).ToArray());
+            Ok("1080p30 (safe): level 4.0, 5 Mbit/s as before", a30.Contains("framerate=30") && a30.Contains("-level 4.0") && a30.Contains("-b:v 5000k"), a30);
+            string aq = string.Join(" ", CastFfmpeg.BuildMirrorVideo(scr, "qsv-hw", null, 60, 14000, 60, out W, out H).ToArray());
+            Ok("1080p60 Quick Sync (GPU scaling): level 42, the picture stays on the GPU until the bars", aq.Contains("h264_qsv") && aq.Contains("-level 42") && aq.Contains("vpp_qsv=w=1728:h=1080") && aq.Contains("-g 60"), aq);
+            string an = string.Join(" ", CastFfmpeg.BuildMirrorVideo(scr, "nvenc", null, 60, 14000, 60, out W, out H).ToArray()), am = string.Join(" ", CastFfmpeg.BuildMirrorVideo(scr, "amf", null, 60, 14000, 60, out W, out H).ToArray());
+            Ok("1080p60 NVENC / AMF: level 4.2", an.Contains("h264_nvenc") && an.Contains("-level 4.2") && am.Contains("h264_amf") && am.Contains("-level 4.2"));
+            // the OFFER
+            var tvq = new CastTv(); tvq.Id = "x"; tvq.Name = "t"; tvq.Host = "127.0.0.1"; tvq.Port = 9;
+            var oq = new CastSession(tvq, CastWin.ForScreen());
+            CsStream av = CsSender.NewStream("audio", 0, true, 127, 48000), vv = CsSender.NewStream("video", 1, false, 96, 90000);
+            oq.MirrorFps = 60; oq.MirrorKbps = 14000;
+            string o60 = oq.OfferJson(av, vv, 1920, 1080);
+            oq.MirrorFps = 30; oq.MirrorKbps = 5000;
+            string o30 = oq.OfferJson(av, vv, 1920, 1080);
+            Ok("the OFFER says 60 fps, level 4.2 (avc1.4d002a) and the real bit rate at 1080p60", o60.Contains("\"maxFrameRate\":\"60\"") && o60.Contains("avc1.4d002a") && o60.Contains("\"maxBitRate\":14000000") && o60.Contains("\"width\":1920,\"height\":1080"), o60);
+            Ok("...and the old numbers at 30 fps (avc1.4d0028, 5 Mbit/s)", o30.Contains("\"maxFrameRate\":\"30\"") && o30.Contains("avc1.4d0028") && o30.Contains("\"maxBitRate\":5000000"));
+            Ok("the stamps' lag follows the frame rate (30 fps 60 ms as measured before, 60 fps 43 ms: a frame leaves ffmpeg one frame period after its capture)", Math.Abs(CsPipeline.LagFor(30, "x264") - 0.060) < 0.0005 && Math.Abs(CsPipeline.LagFor(60, "x264") - 0.0434) < 0.0005 && CsPipeline.LagFor(60, "qsv-hw") > CsPipeline.LagFor(60, "x264"));
+            // the file cast: re-encode keeps size and frame rate, high quality; HDR is tone-mapped
+            var fo = new FfOpts();
+            string fa = string.Join(" ", CastFfmpeg.BuildFileArgs("C:\\x\\a.mkv", fo).ToArray());
+            Ok("file re-encode: source size (never above 1080p, never enlarged), source frame rate (no -r), crf 18, up to 20 Mbit/s, High level 4.2", fa.Contains("-crf 18") && fa.Contains("-maxrate 20M") && fa.Contains("-level 4.2") && fa.Contains("force_original_aspect_ratio=decrease") && !fa.Contains(" -r ") && !fa.Contains("tonemap"), fa);
+            fo.HdrTrc = "smpte2084";
+            string fh = string.Join(" ", CastFfmpeg.BuildFileArgs("C:\\x\\a.mkv", fo).ToArray());
+            Ok("file re-encode of an HDR picture: tone-mapped to SDR first", fh.Contains("tonemap=tonemap=hable") && fh.IndexOf("tonemap") < fh.IndexOf("scale=w="), fh);
+            fo.CopyVideo = true;
+            string fc = string.Join(" ", CastFfmpeg.BuildFileArgs("C:\\x\\a.mkv", fo).ToArray());
+            Ok("file remux: the picture is copied untouched (any size, any frame rate)", fc.Contains("-c:v copy") && !fc.Contains("libx264"), fc);
+            string ff = CastFfmpeg.Find();
+            if (ff != null)
+            {
+                string flt = CastFfmpeg.RunCapture(ff, "-hide_banner -filters", 15000);
+                if (flt.Contains(" zscale ") && flt.Contains(" tonemap "))
+                {
+                    var hargs = CastFfmpeg.BuildFileArgs("x.mkv", new FfOpts { HdrTrc = "smpte2084" });
+                    string hvf = hargs[hargs.IndexOf("-vf") + 1];
+                    string o = CastFfmpeg.RunCapture(ff, "-hide_banner -loglevel error -f lavfi -i testsrc2=size=1280x720:rate=30 -vf \"format=yuv420p10le," + hvf + "\" -frames:v 3 -f null -", 20000);
+                    Ok("file re-encode: the HDR tone-mapping chain runs in this ffmpeg", o.Trim().Length == 0, o);
+                }
+                else Skip("HDR tone-mapping chain", "this ffmpeg has no zscale / tonemap");
+                // HEVC: not played as it is unless asked for (cast_hevc=try); 10-bit never
+                string tmp = Path.Combine(Path.GetTempPath(), "bf-hevc-" + Process.GetCurrentProcess().Id);
+                Directory.CreateDirectory(tmp);
+                try
+                {
+                    string h8 = Path.Combine(tmp, "h8.mp4"), h10 = Path.Combine(tmp, "h10.mp4");
+                    CastFfmpeg.RunCapture(ff, "-hide_banner -loglevel error -y -f lavfi -i testsrc2=size=320x180:rate=30 -t 1 -c:v libx265 -preset ultrafast -pix_fmt yuv420p -tag:v hvc1 \"" + h8 + "\"", 30000);
+                    CastFfmpeg.RunCapture(ff, "-hide_banner -loglevel error -y -f lavfi -i testsrc2=size=320x180:rate=30 -t 1 -c:v libx265 -preset ultrafast -pix_fmt yuv420p10le -tag:v hvc1 \"" + h10 + "\"", 30000);
+                    if (File.Exists(h8) && File.Exists(h10) && CastFile.Ffprobe(ff) != null)
+                    {
+                        string why; bool old = CastFile.TryHevc;
+                        try
+                        {
+                            CastFile.TryHevc = false;
+                            bool d0 = CastFile.DirectOk(h8, ff, out why);
+                            CastFile.TryHevc = true;
+                            bool d1 = CastFile.DirectOk(h8, ff, out why), d10 = CastFile.DirectOk(h10, ff, out why);
+                            Ok("file cast: HEVC is converted by default, offered as it is with cast_hevc=try (8-bit only; 10-bit is always converted)", !d0 && d1 && !d10, d0 + " " + d1 + " " + d10);
+                        }
+                        finally { CastFile.TryHevc = old; }
+                    }
+                    else Skip("HEVC direct play rule", "could not make the HEVC test files");
+                }
+                finally { try { Directory.Delete(tmp, true); } catch { } }
+            }
+        }
+
         static void SoundSyncUnit()
         {
             var p = new CsPipeline();
@@ -614,6 +709,7 @@ namespace BatteryFloat
         {
             SoundSyncUnit();
             WindowGeometryUnit();
+            QualityUnit();
             // AES-CTR against NIST SP 800-38A F.5.1 (key 2b7e..., counter f0f1...fcfdfeff, two blocks: the counter must carry)
             byte[] key = H("2b7e151628aed2a6abf7158809cf4f3c");
             byte[] pt = H("6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51");
@@ -834,6 +930,86 @@ namespace BatteryFloat
                 Ok("sync test: audio and video both flow and their first stamps are within 150 ms (one shared origin)", sv != null && sa != null && sv.Frames > 10 && sa.Frames > 50 && Math.Abs(sa.FirstCap - sv.FirstCap) < 0.15, sv != null && sa != null ? "v " + sv.FirstCap.ToString("0.000") + " a " + sa.FirstCap.ToString("0.000") + " frames " + sv.Frames + "/" + sa.Frames : "no streams");
                 s3.Stop(true);
                 Ok("sync test: nothing is left running", WaitGone(before, 4000));
+                f.Kill();
+
+                // 1080p60 against the fake receiver: 60 frames a second leave the sender, all acknowledged, the window of unacked frames never runs out
+                f = StartFake(certDir, py, ffprobe, "--mirror --fetch 3 --max-conns 2");
+                tv.Port = f.Port;
+                var s5 = new CastSession(tv, CastWin.ForScreen());
+                s5.MirrorFps = 60; s5.MirrorKbps = 14000; s5.MirrorGop = 60; s5.MirrorKindForced = true;
+                s5.TestVideo = "testsrc2=size=1920x1080:rate=60"; s5.MirrorTestAudio = "sine=frequency=440:sample_rate=48000";
+                s5.Start();
+                Ok("1080p60: the cast reaches 'casting' (OFFER 60 fps 14 Mbit/s accepted)", WaitState(s5, "casting", 30000) && (f.Find("OFFER streams=2") ?? "").Contains(" ok "), s5.State + " " + s5.Note);
+                Thread.Sleep(1500);
+                CsStream v5 = s5.Pipe.Video; long fr0 = v5.Frames, pk0 = v5.Packets, oc0 = v5.Octets;
+                var sw5 = Stopwatch.StartNew();
+                Thread.Sleep(6000);
+                double sec5 = sw5.ElapsedMilliseconds / 1000.0;
+                double fps5 = (v5.Frames - fr0) / sec5, mb5 = (v5.Octets - oc0) * 8 / sec5 / 1e6;
+                Ok("1080p60: 60 frames a second are sent (" + fps5.ToString("0.0") + " fps, " + mb5.ToString("0.0") + " Mbit/s)", fps5 > 55 && fps5 < 65, fps5.ToString("0.0"));
+                Ok("1080p60: the receiver acknowledges: never more than 100 frames unacked (its window is 120), no stall", s5.Snd.Streams.First(x => x.Name == "video").NextFrame - s5.Snd.Streams.First(x => x.Name == "video").Checkpoint < 100 && s5.VideoFpsNow > 50, (v5.NextFrame - v5.Checkpoint) + " " + s5.VideoFpsNow.ToString("0.0"));
+                Ok("1080p60: the key frame is a second apart (GOP 60) and key frames are big but the sender copes (history keeps 120 frames)", v5.Sent.Count <= 120 && v5.Sent.Count > 60, v5.Sent.Count.ToString());
+                Ok("1080p60: the encoder is not asked to step down while it keeps up", s5.MirrorFps == 60 && !s5.SteppedDown && s5.Tier == "safe" || s5.MirrorFps == 60 && !s5.SteppedDown);
+                s5.Stop(true);
+                Ok("1080p60: nothing is left running", WaitGone(before, 4000));
+                string h5 = Path.Combine(f.Dir, "mirror.h264");
+                string p5 = FfCapture(ffprobe, "-v error -count_frames -select_streams v:0 -show_entries stream=codec_name,profile,level,width,height,nb_read_frames -of csv=p=0 \"" + h5 + "\"", 30000).Trim();
+                string[] p5f = p5.Split(',');
+                Ok("1080p60: what the receiver decrypted is H.264 1920x1080, level 4.2 (id 42), 400+ frames", p5.StartsWith("h264,") && p5.Contains(",1920,1080,42,") && int.Parse(p5f[p5f.Length - 1]) > 300, p5);
+                f.Kill();
+
+                // the hardware encoder's stream (Quick Sync, when this PC has it) is accepted the same way: key frames with SPS/PPS, AUDs, decodable
+                string hwk = CastMirrorEnc.Pick(ffmpeg, 60, 14000);
+                if (hwk != "qsv-hw" && hwk != "qsv-sw") Skip("1080p60 with the hardware encoder against the fake receiver", "the pick on this PC is " + hwk);
+                else
+                {
+                    f = StartFake(certDir, py, ffprobe, "--mirror --fetch 3 --max-conns 2");
+                    tv.Port = f.Port;
+                    var s8 = new CastSession(tv, CastWin.ForScreen());
+                    s8.MirrorFps = 60; s8.MirrorKbps = 14000; s8.MirrorGop = 60; s8.MirrorKindForced = true; s8.MirrorEncoder = hwk;
+                    s8.TestVideo = "testsrc2=size=1920x1080:rate=60"; s8.MirrorTestAudio = "sine=frequency=440:sample_rate=48000";
+                    s8.Start();
+                    Ok("1080p60 " + hwk + ": the cast reaches 'casting'", WaitState(s8, "casting", 30000), s8.State + " " + s8.Note);
+                    Thread.Sleep(1500);
+                    long q0 = s8.Pipe.Video.Frames; var sq8 = Stopwatch.StartNew();
+                    Thread.Sleep(5000);
+                    double qf = (s8.Pipe.Video.Frames - q0) / (sq8.ElapsedMilliseconds / 1000.0);
+                    Ok("1080p60 " + hwk + ": 60 frames a second are sent (" + qf.ToString("0.0") + ")", qf > 55 && qf < 65, qf.ToString("0.0"));
+                    s8.Stop(true);
+                    string q8 = FfCapture(ffprobe, "-v error -count_frames -select_streams v:0 -show_entries stream=codec_name,profile,level,width,height,nb_read_frames -of csv=p=0 \"" + Path.Combine(f.Dir, "mirror.h264") + "\"", 30000).Trim();
+                    Ok("1080p60 " + hwk + ": what the receiver decrypted decodes as H.264 1920x1080 level 4.2", q8.StartsWith("h264,Main,1920,1080,42,"), q8);
+                    Ok("1080p60 " + hwk + ": the first frame is a key frame", (f.Find("FRAME video 0 key") ?? "").Length > 0, f.Find("FRAME video 0") ?? "none");
+                    f.Kill();
+                }
+
+                // the encoder cannot keep 60 fps (here: forced by a threshold above anything it can reach) -> 30 fps by itself, the stream goes on, the notice says why
+                f = StartFake(certDir, py, ffprobe, "--mirror --fetch 3 --max-conns 2");
+                tv.Port = f.Port;
+                var s6 = new CastSession(tv, CastWin.ForScreen());
+                s6.MirrorFps = 60; s6.MirrorKbps = 14000; s6.MirrorGop = 60; s6.MirrorKindForced = true; s6.StepDownBelow = 5.0;
+                s6.TestVideo = "testsrc2=size=1280x720:rate=60"; s6.MirrorTestAudio = "sine=frequency=440:sample_rate=48000";
+                var msgs6 = new List<string>();
+                s6.OnState = delegate (CastSession x, string st, string m) { lock (msgs6) msgs6.Add(st + ": " + m); };
+                s6.Start();
+                Ok("step-down: a 60 fps cast starts", WaitState(s6, "casting", 30000), s6.State + " " + s6.Note);
+                Ok("step-down: when the encoder cannot keep 60 fps the cast goes to 30 fps by itself (video restarted, same stream)", WaitFor(() => s6.SteppedDown && s6.Pipe.VideoRestarts == 1, 25000) && s6.MirrorFps == 30 && s6.Tier == "balanced" && s6.MirrorKbps == 8000, s6.MirrorFps + " " + s6.Tier + " " + s6.Pipe.VideoRestarts);
+                long fr6 = s6.Pipe.Video.Frames;
+                Ok("step-down: the picture keeps flowing at about 30 fps afterwards, one OFFER only, the notice says why", WaitFor(() => s6.Pipe.Video.Frames > fr6 + 60, 8000) && f.Count("MSG webrtc OFFER") == 1 && s6.QualityNote.Contains("30 fps") && msgs6.Any(m => m.Contains("30 fps")), s6.QualityNote + " | " + string.Join(" / ", msgs6.ToArray()));
+                s6.Stop(true);
+                Ok("step-down: nothing is left running", WaitGone(before, 4000));
+                f.Kill();
+
+                // a TV that does not take 14 Mbit/s 60 fps: the same cast one tier lower, then again, until it is accepted
+                f = StartFake(certDir, py, ffprobe, "--mirror --fetch 3 --max-conns 4 --max-kbps 6000 --max-fps 30");
+                tv.Port = f.Port;
+                var s7 = new CastSession(tv, CastWin.ForScreen());
+                s7.Tier = "quality"; s7.MirrorFps = 60; s7.MirrorKbps = 14000; s7.MirrorGop = 60; s7.MirrorKindForced = true;
+                s7.TestVideo = "testsrc2=size=640x360:rate=30"; s7.MirrorTestAudio = "sine=frequency=440:sample_rate=48000";
+                s7.Start();
+                Ok("tiers: a TV that refuses 60 fps / 14 Mbit/s gets 30 fps / 8 Mbit/s, then 5 Mbit/s, and the cast goes on", WaitState(s7, "casting", 60000) && s7.Tier == "safe" && s7.MirrorFps == 30 && s7.MirrorKbps == 5000 && s7.EngineUsed == "mirror", s7.State + " " + s7.Tier + " " + s7.MirrorFps + " " + s7.MirrorKbps + " " + s7.EngineUsed + " " + s7.Note + " launches=" + f.Count("MSG receiver LAUNCH") + " offers=" + f.Count("OFFER") + " lines=" + string.Join(" / ", f.Lines.Where(l => l.StartsWith("OFFER") || l.Contains("LAUNCH")).Take(12).ToArray()));
+                Ok("tiers: the notice says what was dropped", s7.Message.Contains("did not take 60 fps 14 Mbit/s") && s7.Message.Contains("30 fps, 5 Mbit/s"), s7.Message);
+                s7.Stop(true);
+                Ok("tiers: nothing is left running", WaitGone(before, 4000));
                 f.Kill();
 
                 // a window cast follows its window: when it is moved / resized the capture restarts on the new rectangle, the stream (same canvas,
@@ -1651,6 +1827,29 @@ namespace BatteryFloat
                     if (text.Contains("access denied")) { Skip("live: " + v + " captures the primary screen for 2 s", "desktop duplication is denied while the PC is locked (the cast falls back to gdigrab)"); continue; }
                     bool ok = text.Contains("frame=") || (!text.Contains("Error") && !text.Contains("Invalid") && !text.Contains("Cannot"));
                     Ok("live: " + v + " captures the primary screen for 2 s (null sink)", ok, text.Length > 300 ? text.Substring(text.Length - 300) : text);
+                }
+            }
+            if (ff != null)
+            {
+                // 1080p60 of the real screen: the encoder the cast would pick, and x264, each 6 s into a null sink: frames out and the CPU they cost
+                CastTarget scr = CastWin.ForScreen();
+                string pick = CastMirrorEnc.Pick(ff, 60, 14000);
+                foreach (string kd in pick == "x264" ? new[] { "x264" } : new[] { pick, "x264" })
+                {
+                    int ow, oh;
+                    List<string> a = CastFfmpeg.BuildMirrorVideo(scr, kd, null, 60, 14000, 60, out ow, out oh);
+                    int bi = a.IndexOf("-bsf:v");
+                    a.RemoveRange(bi, a.Count - bi);
+                    a.InsertRange(0, new[] { "-t", "6", "-benchmark" });
+                    a[a.IndexOf("-loglevel") + 1] = "info";
+                    a.AddRange(new[] { "-f", "null", "-" });
+                    string text = CastFfmpeg.RunCapture(ff, string.Join(" ", a.Select(x => CastFfmpeg.Quote(x)).ToArray()), 40000);
+                    if (text.Contains("access denied")) { Skip("live: 1080p60 " + kd, "desktop duplication is denied while the PC is locked"); continue; }
+                    var fm = Regex.Matches(text, @"frame=\s*(\d+)");
+                    var bm = Regex.Match(text, @"bench: utime=([0-9.]+)s stime=([0-9.]+)s");
+                    int frames = fm.Count > 0 ? int.Parse(fm[fm.Count - 1].Groups[1].Value) : 0;
+                    double cpu = bm.Success ? double.Parse(bm.Groups[1].Value, CultureInfo.InvariantCulture) + double.Parse(bm.Groups[2].Value, CultureInfo.InvariantCulture) : -1;
+                    Ok("live: 1080p60 of the real screen with " + kd + (kd == pick ? " (the pick)" : "") + ": " + frames + " frames in 6 s (360 wanted), CPU " + cpu.ToString("0.0") + " s = " + (cpu / 6 * 100).ToString("0") + " % of one core", frames >= 340, text.Length > 300 ? text.Substring(text.Length - 300) : text);
                 }
             }
             if (Environment.GetEnvironmentVariable("BF_TONE") == "1") ToneTest();

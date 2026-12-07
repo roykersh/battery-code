@@ -846,6 +846,10 @@ namespace BatteryFloat
         public bool Autostart = true, HideFullscreen = true;
         public bool Cast = true;   // cast=off in settings.ini hides the Cast button
         public int CastAudioOffsetMs = 0;   // cast_audio_offset_ms: added to the sound's time stamps in a screen / window cast (negative = sound earlier against the picture)
+        public string CastQuality = "quality";   // cast_quality: quality (1080p60, 14 Mbit/s) | balanced (30 fps, 8 Mbit/s) | safe (30 fps, 5 Mbit/s)
+        public int CastFps, CastKbps;       // cast_fps / cast_kbps: override the preset's frame rate (15..60) / bit rate (1000..40000); 0 = the preset's
+        public bool CastHevc;               // cast_hevc=try: an 8-bit HEVC file is offered to the TV as it is (a refusal falls back to converting)
+        public string CastEncoder = "auto"; // cast_encoder: auto | x264 | qsv-hw | qsv-sw | nvenc | amf
         public int CastDelayMs = 200;       // cast_delay_ms: how long the TV holds each frame (its play-out delay and its buffer against Wi-Fi jitter); lower = less delay, less safety. 50..1000
         public bool CastMutePc = true;      // cast_mute_pc=off: the PC keeps playing its own sound during a screen / window cast
         public string CastEngine = "auto";   // cast_engine=stream: never use Chrome's mirroring, always the built-in ffmpeg stream
@@ -880,6 +884,11 @@ namespace BatteryFloat
                     else if (k == "hidefullscreen") s.HideFullscreen = v != "0";
                     else if (k == "cast") s.Cast = !(v == "off" || v == "0" || v == "false" || v == "no");
                     else if (k == "cast_audio_offset_ms" && int.TryParse(v, out n)) s.CastAudioOffsetMs = Math.Max(-1000, Math.Min(1000, n));
+                    else if (k == "cast_quality") s.CastQuality = v == "balanced" || v == "safe" ? v : "quality";
+                    else if (k == "cast_fps" && int.TryParse(v, out n)) s.CastFps = n <= 0 ? 0 : Math.Max(15, Math.Min(60, n));
+                    else if (k == "cast_kbps" && int.TryParse(v, out n)) s.CastKbps = n <= 0 ? 0 : Math.Max(1000, Math.Min(40000, n));
+                    else if (k == "cast_hevc") s.CastHevc = v == "try" || v == "on" || v == "1";
+                    else if (k == "cast_encoder") s.CastEncoder = v == "x264" || v == "qsv-hw" || v == "qsv-sw" || v == "nvenc" || v == "amf" ? v : "auto";
                     else if (k == "cast_delay_ms" && int.TryParse(v, out n)) s.CastDelayMs = Math.Max(50, Math.Min(1000, n));
                     else if (k == "cast_mute_pc") s.CastMutePc = !(v == "off" || v == "0" || v == "false" || v == "no");
                     else if (k == "cast_engine") s.CastEngine = v == "stream" || v == "ffmpeg" ? "stream" : v == "chrome" ? "chrome" : v == "mirror" ? "mirror" : "auto";
@@ -913,6 +922,11 @@ namespace BatteryFloat
                 if (CastEngine != "auto") sb.Append("cast_engine=").Append(CastEngine).Append("\r\n");
                 if (!CastMutePc) sb.Append("cast_mute_pc=off\r\n");
                 if (CastAudioOffsetMs != 0) sb.Append("cast_audio_offset_ms=").Append(CastAudioOffsetMs).Append("\r\n");
+                if (CastQuality != "quality") sb.Append("cast_quality=").Append(CastQuality).Append("\r\n");
+                if (CastFps != 0) sb.Append("cast_fps=").Append(CastFps).Append("\r\n");
+                if (CastKbps != 0) sb.Append("cast_kbps=").Append(CastKbps).Append("\r\n");
+                if (CastHevc) sb.Append("cast_hevc=try\r\n");
+                if (CastEncoder != "auto") sb.Append("cast_encoder=").Append(CastEncoder).Append("\r\n");
                 if (CastDelayMs != 200) sb.Append("cast_delay_ms=").Append(CastDelayMs).Append("\r\n");
                 foreach (string f in Shelf) sb.Append("shelf=").Append(f).Append("\r\n");
                 File.WriteAllText(Path.Combine(Dir, "settings.ini.tmp"), sb.ToString());
@@ -2149,7 +2163,7 @@ namespace BatteryFloat
         public Island(Settings cfg, bool pinned)
         {
             this.cfg = cfg;
-            if (cfg != null) { CastSession.Engine = cfg.CastEngine; CastSession.MutePc = cfg.CastMutePc; CastSession.AudioOffsetMs = cfg.CastAudioOffsetMs; CastSession.DefaultDelayMs = cfg.CastDelayMs; }
+            if (cfg != null) { CastSession.Engine = cfg.CastEngine; CastSession.MutePc = cfg.CastMutePc; CastSession.AudioOffsetMs = cfg.CastAudioOffsetMs; CastSession.DefaultDelayMs = cfg.CastDelayMs; CastSession.ApplyQuality(cfg); }
             this.pinned = pinned;
             FormBorderStyle = FormBorderStyle.None;
             ShowInTaskbar = false;
@@ -3260,7 +3274,7 @@ namespace BatteryFloat
         {
             if (castSess != null) castSess.Stop(false);
             if (!CastLink.LoopbackOnly) CastSession.LogPath = Path.Combine(Settings.Dir, "cast-last.txt");   // the cast log: see CastSession.Log
-            if (!CastLink.LoopbackOnly) try { CastSession.DefaultDelayMs = Settings.Load().CastDelayMs; } catch { }   // cast_delay_ms: edit settings.ini, the next cast uses it
+            if (!CastLink.LoopbackOnly) try { Settings fresh = Settings.Load(); CastSession.DefaultDelayMs = fresh.CastDelayMs; CastSession.ApplyQuality(fresh); } catch { }   // cast_delay_ms, cast_quality...: edit settings.ini, the next cast uses it
             var sess = new CastSession(tv, target);
             sess.OnState = delegate (CastSession x, string state, string msg) { Post(delegate { OnCastState(x, state, msg); }); };
             castSess = sess; castState = "connecting"; castTvName = tv.Name;
@@ -5396,6 +5410,7 @@ namespace BatteryFloat
         public int AudioRate, AudioCh = 2;      // AudioRate > 0: raw PCM on stdin
         public bool AudioFloat = true;
         public double StartSec;                 // a file: start this many seconds in (a seek of a converted file restarts ffmpeg here)
+        public string HdrTrc;                   // a file: its HDR transfer function (smpte2084 = PQ, arib-std-b67 = HLG): tone-mapped to SDR when it has to be re-encoded
         public bool CopyVideo;                  // a file: the picture is copied as it is (H.264 the TV can play), only the sound is converted
         public string TestVideo, TestAudio;     // selftest: lavfi sources instead of the screen / the loopback
     }
@@ -5519,10 +5534,13 @@ namespace BatteryFloat
             }
             var a = new List<string> { "-hide_banner", "-loglevel", "warning", "-nostats", "-nostdin" };
             if (ss != null) { a.Add("-ss"); a.Add(ss); }
+            // re-encoding keeps the source's size (never above 1080p, never enlarged) and frame rate (no -r: a 60 fps file stays 60 fps), at high
+            // quality (crf 18, up to 20 Mbit/s, High profile level 4.2 = 1080p60); an HDR picture is tone-mapped to SDR (8-bit H.264 cannot carry it)
+            string tone = o.HdrTrc != null ? "setparams=color_primaries=bt2020:color_trc=" + o.HdrTrc + ":colorspace=bt2020nc,zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv," : "";
             a.AddRange(new[] { "-re", "-i", path, "-map", "0:v:0", "-map", "0:a:0?",
-                "-vf", "scale=w=" + o.MaxW + ":h=" + o.MaxH + ":force_original_aspect_ratio=decrease:force_divisible_by=2,format=" + (o.Encoder == "libx264" ? "yuv420p" : "nv12") });
-            if (o.Encoder == "libx264") a.AddRange(new[] { "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-maxrate", "10M", "-bufsize", "20M", "-profile:v", "high" });
-            else { a.AddRange(new[] { "-c:v", o.Encoder, "-b:v", "8000k" }); }
+                "-vf", tone + "scale=w=" + o.MaxW + ":h=" + o.MaxH + ":force_original_aspect_ratio=decrease:force_divisible_by=2,format=" + (o.Encoder == "libx264" ? "yuv420p" : "nv12") });
+            if (o.Encoder == "libx264") a.AddRange(new[] { "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-maxrate", "20M", "-bufsize", "40M", "-profile:v", "high", "-level", "4.2" });
+            else { a.AddRange(new[] { "-c:v", o.Encoder, "-b:v", "16000k" }); }
             a.AddRange(new[] { "-force_key_frames", "expr:gte(t,n_forced*2)", "-sc_threshold", "0" });
             a.AddRange(new[] { "-c:a", "aac", "-b:a", "192k", "-ac", "2", "-ar", "48000" });
             a.AddRange(new[] { "-flush_packets", "1", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1" });
@@ -5643,10 +5661,11 @@ namespace BatteryFloat
             if (vf != null) a.AddRange(new[] { "-vf", vf });
             a.AddRange(new[] { "-fps_mode", "cfr", "-r", fps.ToString() });
             string K = kbps + "k", B = Math.Max(500, kbps / 3) + "k", G = gop.ToString();
-            if (kind == "nvenc") a.AddRange(new[] { "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-profile:v", "main", "-bf", "0", "-rc", "cbr", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G });
-            else if (kind == "amf") a.AddRange(new[] { "-c:v", "h264_amf", "-usage", "ultralowlatency", "-profile:v", "main", "-bf", "0", "-rc", "cbr", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G });
-            else if (kind == "qsv-hw" || kind == "qsv-sw") a.AddRange(new[] { "-c:v", "h264_qsv", "-preset", "veryfast", "-profile:v", "main", "-level", "40", "-bf", "0", "-look_ahead", "0", "-async_depth", "1", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G });
-            else a.AddRange(new[] { "-c:v", "libx264", "-preset", "ultrafast", "-tune", Environment.GetEnvironmentVariable("BF_TUNE") ?? "zerolatency", "-profile:v", Environment.GetEnvironmentVariable("BF_PROFILE") ?? "main", "-level", "4.0", "-bf", "0", "-sc_threshold", "0", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G, "-keyint_min", G, "-x264-params", Environment.GetEnvironmentVariable("BF_X264") ?? "repeat-headers=1" });
+            string lvl = fps > 30 ? "4.2" : "4.0", lvlq = fps > 30 ? "42" : "40";     // H.264 level: 1080p60 needs 4.2 (the OFFER says avc1.4d002a then)
+            if (kind == "nvenc") a.AddRange(new[] { "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-profile:v", "main", "-level", lvl, "-bf", "0", "-rc", "cbr", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G });
+            else if (kind == "amf") a.AddRange(new[] { "-c:v", "h264_amf", "-usage", "ultralowlatency", "-profile:v", "main", "-level", lvl, "-bf", "0", "-rc", "cbr", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G });
+            else if (kind == "qsv-hw" || kind == "qsv-sw") a.AddRange(new[] { "-c:v", "h264_qsv", "-preset", "veryfast", "-profile:v", "main", "-level", lvlq, "-bf", "0", "-look_ahead", "0", "-async_depth", "1", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G });
+            else a.AddRange(new[] { "-c:v", "libx264", "-preset", "ultrafast", "-tune", Environment.GetEnvironmentVariable("BF_TUNE") ?? "zerolatency", "-profile:v", Environment.GetEnvironmentVariable("BF_PROFILE") ?? "main", "-level", lvl, "-bf", "0", "-sc_threshold", "0", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G, "-keyint_min", G, "-x264-params", Environment.GetEnvironmentVariable("BF_X264") ?? "repeat-headers=1" });
             a.AddRange(new[] { "-bsf:v", "dump_extra=freq=keyframe,h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "pipe:1" });
             return a;
         }
@@ -5739,7 +5758,7 @@ namespace BatteryFloat
             catch { return ""; }
         }
 
-        public sealed class Info { public string V = "", A = "", VProfile = "", PixFmt = ""; public int VLevel, W, H, Channels; public double Duration; }
+        public sealed class Info { public string V = "", A = "", VProfile = "", PixFmt = "", Transfer = "", Fps = ""; public bool Hdr { get { return Transfer == "smpte2084" || Transfer == "arib-std-b67"; } } public int VLevel, W, H, Channels; public double Duration; }
 
         // one ffprobe: codecs, the video's profile / level / pixel format / size, the sound's channels and the length (null = cannot tell)
         public static Info Probe(string path, string ffmpeg)
@@ -5748,7 +5767,7 @@ namespace BatteryFloat
             if (fp == null) return null;
             try
             {
-                string o = CastFfmpeg.RunCapture(fp, "-v error -show_entries stream=codec_name,codec_type,profile,level,pix_fmt,width,height,channels:format=duration -of json " + CastFfmpeg.Quote(path), 20000);
+                string o = CastFfmpeg.RunCapture(fp, "-v error -show_entries stream=codec_name,codec_type,profile,level,pix_fmt,width,height,channels,color_transfer,r_frame_rate:format=duration -of json " + CastFfmpeg.Quote(path), 20000);
                 var d = new JavaScriptSerializer().DeserializeObject(o) as Dictionary<string, object>;
                 if (d == null) return null;
                 var info = new Info();
@@ -5760,7 +5779,7 @@ namespace BatteryFloat
                         string type = Sx(sd, "codec_type");
                         if (type == "video" && info.V.Length == 0 && Sx(sd, "codec_name") != "mjpeg" && Sx(sd, "codec_name") != "png")
                         {
-                            info.V = Sx(sd, "codec_name"); info.VProfile = Sx(sd, "profile"); info.PixFmt = Sx(sd, "pix_fmt");
+                            info.V = Sx(sd, "codec_name"); info.VProfile = Sx(sd, "profile"); info.PixFmt = Sx(sd, "pix_fmt"); info.Transfer = Sx(sd, "color_transfer"); info.Fps = Sx(sd, "r_frame_rate");
                             int.TryParse(Sx(sd, "level"), out info.VLevel); int.TryParse(Sx(sd, "width"), out info.W); int.TryParse(Sx(sd, "height"), out info.H);
                         }
                         else if (type == "audio" && info.A.Length == 0) { info.A = Sx(sd, "codec_name"); int.TryParse(Sx(sd, "channels"), out info.Channels); }
@@ -5787,6 +5806,7 @@ namespace BatteryFloat
             return "convert";
         }
 
+        public static bool TryHevc = Environment.GetEnvironmentVariable("BF_HEVC") == "1";   // settings cast_hevc=try: HEVC files are offered to the TV as they are; a refusal still falls back to converting
         public static bool DirectOk(string path, string ffmpeg, out string why)
         {
             string ext = Path.GetExtension(path).ToLowerInvariant();
@@ -5796,7 +5816,7 @@ namespace BatteryFloat
             if (c.Length == 0) return true;   // cannot tell (no ffprobe): let the TV try; a refusal falls back to converting
             why = c;
             string[] f = c.Split('/');
-            bool vOk = f[0] == "h264" || f[0] == "vp8" || f[0] == "vp9";
+            bool vOk = f[0] == "h264" || f[0] == "vp8" || f[0] == "vp9" || TryHevc && f[0] == "hevc";   // 8-bit HEVC only when asked for (cast_hevc=try)
             bool aOk = f[1] == "none" || f[1] == "aac" || f[1] == "mp3" || f[1] == "opus" || f[1] == "vorbis" || f[1] == "flac";
             return vOk && aOk;
         }
@@ -6991,7 +7011,7 @@ namespace BatteryFloat
                     pk[i] = p;
                 }
                 s.Sent[fid] = pk;
-                while (s.Sent.Count > 90) { uint old = s.Sent.Keys.First(); s.Sent.Remove(old); }
+                while (s.Sent.Count > (s.Name == "video" ? 120 : 90)) { uint old = s.Sent.Keys.First(); s.Sent.Remove(old); }
                 if (!s.Started) { s.FirstSent = Now; s.FirstCap = captureSec; }
                 s.Started = true; s.Frames++;
                 long t0 = Stopwatch.GetTimestamp();
@@ -7206,7 +7226,7 @@ namespace BatteryFloat
         public CsSender Out;
         public CsStream Video, Audio;
         public int Fps = 30;
-        public double VideoLagSec = 0.060, AudioLagSec = 0.035;    // how old a frame is when ffmpeg hands it over (see Stamp): the capture time = arrival - this
+        public double VideoLagSec = LagFor(30, "x264"), AudioLagSec = 0.035;    // how old a frame is when ffmpeg hands it over (see Stamp): the capture time = arrival - this
         public Action<string> Trace;
         public DateTime Spawned = DateTime.UtcNow;
         public volatile bool Ready;           // the receiver answered: frames may go out
@@ -7240,6 +7260,9 @@ namespace BatteryFloat
                 return anchor + media;
             }
         }
+        // The arrival of a frame minus this is its capture time. A frame leaves ffmpeg when the NEXT one's access unit delimiter shows (one frame
+        // period later) after about 27 ms of capture + encode (tools\lag_probe.py: x264 30 fps 43.5 ms floor, 60 fps 25.2 ms; Quick Sync about 5 ms more).
+        public static double LagFor(int fps, string kind) { return 0.0267 + 1.0 / Math.Max(1, fps) + (kind != null && kind.StartsWith("qsv") ? 0.005 : 0); }
         Clock vClock = new Clock();
         readonly Clock aClock = new Clock();
         // lip-sync test sources (a flash and a beep generated at the same media time): both streams are stamped from ONE origin, so the stamps say
@@ -7431,54 +7454,75 @@ namespace BatteryFloat
         static string cached;
         static string cachedFor;
 
-        public static string Pick(string ff)
+        // The encoder of a screen / window cast: the first of nvenc, Quick Sync (all on the GPU), amf, Quick Sync (picture through RAM) that really
+        // keeps the cast's frame rate on this PC in a 3 s probe of the real screen; else x264 on the CPU (1080p60 ultrafast: about 1.9 cores of 16
+        // with the capture, measured). The answer is kept in cast-encoder.txt for 14 days, per ffmpeg and frame rate; the file also lists what
+        // each candidate did.
+        public static string Pick(string ff) { return Pick(ff, 30, 5000); }
+        public static string Pick(string ff, int fps, int kbps)
         {
             lock (typeof(CastMirrorEnc))
             {
-                if (cached != null && cachedFor == ff) return cached;
+                string tag = fps > 30 ? "v2 hi" : "v2 lo";      // probed at 60 fps ("hi": good for 30 fps too) or at 30 fps only
+                if (cached != null && (cachedFor == ff + tag || cachedFor == ff + "v2 hi")) return cached;
                 string file = Path.Combine(Settings.Dir, "cast-encoder.txt");
                 try
                 {
                     if (File.Exists(file) && (DateTime.Now - File.GetLastWriteTime(file)).TotalDays < 14)
                     {
                         string[] l = File.ReadAllLines(file);
-                        if (l.Length >= 2 && l[1] == ff) { cached = l[0]; cachedFor = ff; return cached; }
+                        if (l.Length >= 3 && l[1] == ff && (l[2] == tag || l[2] == "v2 hi")) { cached = l[0]; cachedFor = ff + l[2]; return cached; }
                     }
                 }
                 catch { }
                 string list = "";
                 try { list = CastFfmpeg.RunCapture(ff, "-hide_banner -encoders", 15000); } catch { }
                 string pick = "x264";
+                var notes = new List<string>();
                 foreach (string k in new[] { "nvenc", "qsv-hw", "amf", "qsv-sw" })
                 {
                     string enc = k == "nvenc" ? "h264_nvenc" : k == "amf" ? "h264_amf" : "h264_qsv";
-                    if (list.IndexOf(" " + enc + " ", StringComparison.Ordinal) < 0) continue;
-                    if (Probe(ff, k)) { pick = k; break; }
+                    if (list.IndexOf(" " + enc + " ", StringComparison.Ordinal) < 0) { notes.Add(k + ": not in this ffmpeg"); continue; }
+                    string why;
+                    bool ok = Probe(ff, k, fps, kbps, out why);
+                    notes.Add(k + ": " + (ok ? "ok, " : "no, ") + why);
+                    if (ok) { pick = k; break; }
                 }
-                cached = pick; cachedFor = ff;
-                try { File.WriteAllLines(file, new[] { pick, ff }); } catch { }
+                cached = pick; cachedFor = ff + tag;
+                try
+                {
+                    var o = new List<string> { pick, ff, tag };
+                    o.AddRange(notes);
+                    File.WriteAllLines(file, o.ToArray());
+                }
+                catch { }
                 return pick;
             }
         }
 
-        // a real second of the screen through the chosen chain into a null sink: it must come out as frames
-        static bool Probe(string ff, string kind)
+        // 3.5 s of the real screen through the chain into a null sink: it must start, and come out at (nearly) the cast's frame rate
+        static bool Probe(string ff, string kind, int fps, int kbps, out string why)
         {
+            why = "";
             try
             {
                 int w, h;
                 var t = new CastTarget(); t.ScreenW = 1920; t.ScreenH = 1080;   // a 16:9 screen: the chain without padding, the one that must work on the GPU
-                List<string> a = CastFfmpeg.BuildMirrorVideo(t, kind, null, 30, 4000, 30, out w, out h);
+                List<string> a = CastFfmpeg.BuildMirrorVideo(t, kind, null, fps, kbps, fps, out w, out h);
                 int i = a.IndexOf("-bsf:v");
                 a.RemoveRange(i, a.Count - i);
-                a.InsertRange(0, new[] { "-t", "1.5", "-stats" });
+                a.InsertRange(0, new[] { "-t", "3.5", "-stats" });
                 int li = a.IndexOf("-loglevel"); a[li + 1] = "info";
                 a.AddRange(new[] { "-f", "null", "-" });
-                string o = CastFfmpeg.RunCapture(ff, string.Join(" ", a.Select(x => CastFfmpeg.Quote(x)).ToArray()), 12000);
+                var sw = Stopwatch.StartNew();
+                string o = CastFfmpeg.RunCapture(ff, string.Join(" ", a.Select(x => CastFfmpeg.Quote(x)).ToArray()), 15000);
                 var all = Regex.Matches(o, @"frame=\s*(\d+)");
-                return all.Count > 0 && int.Parse(all[all.Count - 1].Groups[1].Value) >= 10 && o.IndexOf("Error initializing", StringComparison.OrdinalIgnoreCase) < 0;
+                int frames = all.Count > 0 ? int.Parse(all[all.Count - 1].Groups[1].Value) : 0;
+                bool err = o.IndexOf("Error initializing", StringComparison.OrdinalIgnoreCase) >= 0 || o.IndexOf("Could not open encoder", StringComparison.OrdinalIgnoreCase) >= 0;
+                why = frames + " frames of " + (int)(3.5 * fps) + " in " + sw.ElapsedMilliseconds + " ms" + (err ? ", the encoder did not start" : "");
+                return !err && frames >= 3.5 * fps * 0.7;
             }
-            catch { return false; }
+            catch (Exception e) { why = e.Message; return false; }
         }
     }
 
@@ -7644,7 +7688,30 @@ namespace BatteryFloat
         // how closely the mirroring offer imitates Chrome's own (captured from its log): 0 = our first version, 1 = + the app launch Chrome sends and GET_CAPABILITIES,
         // 2 = + Chrome's offer fields (h264 profile string, frame rate, bit rate, target delay 200), 3 = + Chrome's audio (10 ms Opus VBR) and video level 4.0 / 5 Mbit
         public static int ChromeLike = EnvInt("BF_CL", 3);
-        public int MirrorKbps = EnvInt("BF_KBPS", ChromeLike >= 3 ? 5000 : 8000), MirrorFps = EnvInt("BF_FPS", 30), MirrorGop = EnvInt("BF_GOP", 30);
+        // Picture quality of a screen / window cast (the mirroring engine). The TV's own answer says its display is 1920x1080 at 60 Hz.
+        //   quality  = 1080p60, 14 Mbit/s, H.264 Main level 4.2     balanced = 1080p30, 8 Mbit/s     safe = 1080p30, 5 Mbit/s, level 4.0 (what it was before)
+        // cast_fps / cast_kbps override the preset's numbers; a cast that the TV refuses, or that this PC / the Wi-Fi cannot keep up, steps down one tier by itself.
+        public static string QualityPreset = "quality";
+        public static int FpsOverride, KbpsOverride;
+        public static string EncoderPref = "auto";
+        public static readonly string[] Tiers = { "quality", "balanced", "safe" };
+        public static void PresetOf(string preset, out int fps, out int kbps)
+        {
+            if (preset == "safe") { fps = 30; kbps = 5000; }
+            else if (preset == "balanced") { fps = 30; kbps = 8000; }
+            else { fps = 60; kbps = 14000; }
+        }
+        public static void ApplyQuality(Settings c) { QualityPreset = c.CastQuality; FpsOverride = c.CastFps; KbpsOverride = c.CastKbps; EncoderPref = c.CastEncoder; CastFile.TryHevc = c.CastHevc || Environment.GetEnvironmentVariable("BF_HEVC") == "1"; }
+        public string Tier = QualityPreset;                // the tier this cast runs at now (it can step down)
+        public int MirrorKbps, MirrorFps, MirrorGop;
+        void InitQuality()
+        {
+            int f, k; PresetOf(Tier, out f, out k);
+            MirrorFps = EnvInt("BF_FPS", Tier == QualityPreset && FpsOverride > 0 ? FpsOverride : f);
+            MirrorKbps = EnvInt("BF_KBPS", Tier == QualityPreset && KbpsOverride > 0 ? KbpsOverride : k);
+            MirrorGop = EnvInt("BF_GOP", MirrorFps);
+            if (EncoderPref != "auto" && MirrorEncoder == null) MirrorEncoder = EncoderPref;
+        }
         static int EnvInt(string n, int d) { int v; return int.TryParse(Environment.GetEnvironmentVariable(n), out v) && v > 0 ? v : d; }
         public string MirrorEncoder, MirrorKind = "";     // the tests pin an encoder kind; MirrorKind is the one used
         public CsPipeline Pipe;
@@ -7666,7 +7733,7 @@ namespace BatteryFloat
         bool tornDown, finalSet, appSeen, played, mediaPlayed, loadSent;
         Thread thread;
 
-        public CastSession(CastTv tv, CastTarget target) { Tv = tv; Target = target; }
+        public CastSession(CastTv tv, CastTarget target) { Tv = tv; Target = target; InitQuality(); }
 
         public bool Active { get { return State == "connecting" || State == "casting"; } }
         public string ErrorTail { get { lock (errTail) return string.Join(" | ", errTail.Skip(Math.Max(0, errTail.Count - 2)).ToArray()); } }
@@ -7716,7 +7783,9 @@ namespace BatteryFloat
                     if (Engine == "chrome") { if (RunChrome()) return; Log("ENGINE chrome gave up: " + Note); }
                     else if (Engine != "stream")
                     {
-                        if (RunMirror()) return;
+                        bool mok = RunMirror();
+                        while (!mok && TierDown()) mok = RunMirror();
+                        if (mok) return;
                         Log("ENGINE mirror gave up: " + Note + " -> next engine");
                         if (CastFfmpeg.Find() == null && Engine == "auto" && RunChrome()) return;
                     }
@@ -7833,6 +7902,67 @@ namespace BatteryFloat
 
         // ---- Cast Streaming: the protocol Chrome's mirroring speaks, sent by this widget itself (no Chrome). false = this TV / PC
         // cannot do it, the caller carries on with the next engine
+        // The TV refused the offer / the capture would not run at this quality: the same cast again one step lower (a hardware encoder that does
+        // not work -> x264; 1080p60 14 Mbit/s -> 1080p30 8 Mbit/s -> 1080p30 5 Mbit/s), because a cast that starts at lower quality beats none.
+        // Only for those failures: a TV without the mirroring app or one that is off gets the usual next engine at once.
+        bool TierDown()
+        {
+            string n = Note ?? "";
+            bool quality = n.Contains("refused the mirroring offer") || n.Contains("did not answer the mirroring offer") || n.Contains("capture stopped") || n.Contains("no picture");
+            if (!quality || stopping.WaitOne(0) || TestVideo != null && !MirrorKindForced) return false;
+            if (MirrorKind != "x264" && MirrorKind != "" && (MirrorEncoder == null || MirrorEncoder != "x264") && (n.Contains("capture") || n.Contains("no picture")))
+            {
+                Log("QUALITY the " + MirrorKind + " encoder failed (" + n + "): again with x264");
+                MirrorEncoder = "x264"; return true;
+            }
+            int i = Array.IndexOf(Tiers, Tier);
+            if (i < 0 || i >= Tiers.Length - 1) return false;
+            string from = Tier + " " + MirrorFps + " fps " + MirrorKbps + " kbps";
+            if (qualityFrom == null) qualityFrom = MirrorFps + " fps " + (MirrorKbps / 1000) + " Mbit/s";
+            Tier = Tiers[i + 1];
+            int f, k; PresetOf(Tier, out f, out k);
+            MirrorFps = Math.Min(MirrorFps, f); MirrorKbps = k; MirrorGop = MirrorFps;
+            Log("QUALITY step down after \"" + n + "\": " + from + " -> " + Tier + " " + MirrorFps + " fps " + MirrorKbps + " kbps");
+            QualityNote = "the TV did not take " + qualityFrom + ": " + MirrorFps + " fps, " + (MirrorKbps / 1000) + " Mbit/s";
+            return true;
+        }
+
+        public string QualityNote = ""; string qualityFrom;
+        public double StepDownBelow = 0.80;            // live: below this share of the frame rate coming out of the encoder (two 3 s looks in a row) -> 30 fps
+        public bool SteppedDown;
+        long qIn, qPk, qRt; double qT = -1; int qBad;
+        public double VideoFpsNow;                     // frames per second that came out of the encoder in the last 3 s
+        // every 3 s: how many frames the encoder really delivered, and how much of what was sent the TV had to ask for again
+        string QualityWatch(string ff, string kind, CsPipeline pipe, int W, int H)
+        {
+            double now = Environment.TickCount / 1000.0;
+            if (qT < 0) { qT = now; qIn = pipe.VideoIn; qPk = pipe.Video.Packets; qRt = pipe.Video.Retransmits; return null; }
+            if (now - qT < 3) return null;
+            double dt = now - qT;
+            long dIn = pipe.VideoIn - qIn, dPk = pipe.Video.Packets - qPk, dRt = pipe.Video.Retransmits - qRt;
+            qT = now; qIn = pipe.VideoIn; qPk = pipe.Video.Packets; qRt = pipe.Video.Retransmits;
+            VideoFpsNow = dIn / dt;
+            if (MirrorFps <= 30 || SteppedDown || (DateTime.UtcNow - startedAt).TotalSeconds < 6) { qBad = 0; return null; }
+            bool slow = VideoFpsNow < MirrorFps * StepDownBelow;
+            bool lossy = dPk >= 300 && dRt * 8 > dPk;          // more than 12 % of the packets asked for again: the Wi-Fi cannot carry it
+            qBad = slow || lossy ? qBad + 1 : 0;
+            if (qBad < 2) return null;
+            qBad = 0; SteppedDown = true;
+            string why = slow ? "this PC delivered only " + VideoFpsNow.ToString("0") + " fps from the encoder" : "the TV asked for " + (100 * dRt / Math.Max(1, dPk)) + " % of the packets again";
+            string from = MirrorFps + " fps " + MirrorKbps + " kbps";
+            MirrorFps = 30; MirrorKbps = Math.Min(MirrorKbps, 8000); MirrorGop = 30; Tier = "balanced";
+            pipe.Fps = 30; pipe.VideoLagSec = CsPipeline.LagFor(30, kind);
+            int w2, h2;
+            List<string> va = CastFfmpeg.BuildMirrorVideo(Target, kind, TestVideo, MirrorFps, MirrorKbps, MirrorGop, out w2, out h2);
+            Log("QUALITY step down live: " + why + "; " + from + " -> 30 fps " + MirrorKbps + " kbps");
+            QualityNote = "30 fps: " + why;
+            pipe.RestartVideo(ff, va);
+            Action<CastSession, string, string> cb = OnState;
+            Message = "Casting to " + Tv.Name + " (30 fps: " + why + ")";
+            if (cb != null) try { cb(this, "casting", Message); } catch { }
+            return null;
+        }
+
         // A window cast follows its window: it is looked at twice a second, and when it has moved or been resized (and stayed so for a moment,
         // so a drag is not chased) the capture is restarted on the new rectangle, into the same 1920x1080 canvas. Closed: the cast ends.
         // Minimized, or entirely off screen: the last picture stays. Returns the reason to stop the cast, or null.
@@ -7873,9 +8003,10 @@ namespace BatteryFloat
             if (ff == null) { Note = "ffmpeg is not installed"; return false; }
             bool test = TestVideo != null;
             Pipe = null; Snd = null;
+            answered.Reset(); answerJson = null; launched.Reset();   // a second go (one tier lower) must not see the first one's answer
             try
             {
-                string kind = MirrorEncoder ?? (test ? "x264" : CastMirrorEnc.Pick(ff));
+                string kind = MirrorEncoder ?? (test ? "x264" : CastMirrorEnc.Pick(ff, MirrorFps, MirrorKbps));
                 MirrorKind = kind;
                 launchApp = AudioOnly && AudioApp ? "85CDB22F" : MirrorAppId;
                 link = new CastLink();
@@ -7897,12 +8028,12 @@ namespace BatteryFloat
                 snd.Trace = Trace;
                 if (Environment.GetEnvironmentVariable("BF_FBDBG") == "1") snd.FbDbg = new List<string>();
                 var pipe = new CsPipeline(); Pipe = pipe;
-                pipe.Out = snd; pipe.Trace = Trace; pipe.Fps = MirrorFps; pipe.AudioMode = AudioOnly; pipe.SyncStamps = SyncStamps; pipe.AudioOffsetMs = AudioOffsetMs;
+                pipe.Out = snd; pipe.Trace = Trace; pipe.Fps = MirrorFps; pipe.VideoLagSec = CsPipeline.LagFor(MirrorFps, kind); pipe.AudioMode = AudioOnly; pipe.SyncStamps = SyncStamps; pipe.AudioOffsetMs = AudioOffsetMs;
                 CsStream audioS = withAudio ? CsSender.NewStream("audio", Environment.GetEnvironmentVariable("BF_SWAPIDX") == "1" ? 1 : 0, true, 127, 48000) : null;
                 CsStream videoS = CsSender.NewStream("video", withAudio ? (Environment.GetEnvironmentVariable("BF_SWAPIDX") == "1" ? 0 : 1) : 0, false, 96, 90000);
                 pipe.Video = videoS; pipe.Audio = audioS;
                 snd.Streams = AudioOnly ? new[] { audioS } : withAudio ? new[] { audioS, videoS } : new[] { videoS };
-                Log("VIDEO ffmpeg kind=" + kind + " out=" + W + "x" + H + " args: " + string.Join(" ", vargs.ToArray()) + "   audio=" + (withAudio ? (la != null ? "loopback " + la.Rate + " Hz " + la.Channels + " ch" : "test source") : "none"));
+                Log("VIDEO ffmpeg kind=" + kind + " quality=" + Tier + " " + MirrorFps + " fps " + MirrorKbps + " kbps out=" + W + "x" + H + " args: " + string.Join(" ", vargs.ToArray()) + "   audio=" + (withAudio ? (la != null ? "loopback " + la.Rate + " Hz " + la.Channels + " ch" : "test source") : "none"));
                 if (!AudioOnly) pipe.StartVideo(ff, vargs);
                 if (withAudio)
                 {
@@ -7958,7 +8089,7 @@ namespace BatteryFloat
                 FirstFrameMs = (long)(DateTime.UtcNow - startedAt).TotalMilliseconds;
                 T("first frame sent");
                 EngineUsed = "mirror";
-                Set("casting", "Casting to " + Tv.Name);
+                Set("casting", "Casting to " + Tv.Name + (QualityNote.Length > 0 ? " (" + QualityNote + ")" : ""));
                 var tick = Stopwatch.StartNew();
                 var followTick = Stopwatch.StartNew();
                 var probe = Stopwatch.StartNew(); int probes = 0;
@@ -7972,6 +8103,7 @@ namespace BatteryFloat
                         if (probes == 3) try { link.Send(transportId, NsWebrtc, "{\"type\":\"GET_CAPABILITIES\",\"seqNum\":20}"); } catch { }
                     }
                     if (!AudioOnly && !pipe.VideoAlive) { Fail((Target.Screen ? "Screen capture stopped." : "The captured window closed.") + " " + pipe.LastError); return true; }
+                    if (!AudioOnly) { string qw = QualityWatch(ff, kind, pipe, W, H); if (qw != null) { Fail(qw); return true; } }
                     if (!AudioOnly && followTick.ElapsedMilliseconds >= FollowEveryMs)
                     {
                         followTick.Restart();
@@ -7979,7 +8111,7 @@ namespace BatteryFloat
                         if (fw2 != null) { Fail(fw2); return true; }
                     }
                     if ((DateTime.UtcNow - snd.LastRx).TotalSeconds > 12) { Fail("The TV stopped answering the stream."); return true; }
-                    if (tick.ElapsedMilliseconds >= 5000 && Trace != null) { tick.Restart(); Trace("STATS " + snd.Stats() + "vIn " + pipe.VideoIn + " aIn " + pipe.AudioIn + " drop " + pipe.Dropped + " vLag " + pipe.VideoLagSeen.ToString("0.000") + " aLag " + pipe.AudioLagSeen.ToString("0.000") + (audio != null ? " | capture " + AudioScope + ": " + audio.NonSilentFrames + " non-silent frames of " + audio.Frames + ", peak " + audio.Peak.ToString("0.0000", CultureInfo.InvariantCulture) : "")); }
+                    if (tick.ElapsedMilliseconds >= 5000 && Trace != null) { tick.Restart(); Trace("STATS " + snd.Stats() + "vIn " + pipe.VideoIn + " aIn " + pipe.AudioIn + " drop " + pipe.Dropped + " vfps " + VideoFpsNow.ToString("0.0") + " vLag " + pipe.VideoLagSeen.ToString("0.000") + " aLag " + pipe.AudioLagSeen.ToString("0.000") + (audio != null ? " | capture " + AudioScope + ": " + audio.NonSilentFrames + " non-silent frames of " + audio.Frames + ", peak " + audio.Peak.ToString("0.0000", CultureInfo.InvariantCulture) : "")); }
                 }
                 return true;
             }
@@ -8017,7 +8149,7 @@ namespace BatteryFloat
                     + "\"timeBase\":\"1/48000\",\"channels\":2,\"bitRate\":128000,\"codecParameter\":\"\"},");
             if (!AudioOnly) sb.Append("{\"index\":" + v.Index + ",\"type\":\"video_source\",\"codecName\":\"h264\",\"rtpProfile\":\"cast\",\"rtpPayloadType\":" + v.PayloadType + ",\"ssrc\":" + v.Ssrc
                 + ",\"targetDelay\":" + TargetDelayMs + ",\"aesKey\":\"" + CsCrypto.Hex(v.Key) + "\",\"aesIvMask\":\"" + CsCrypto.Hex(v.Mask) + "\",\"receiverRtcpEventLog\":true," + Ext()
-                + "\"timeBase\":\"1/90000\",\"channels\":1,\"codecParameter\":\"" + (ChromeLike >= 2 ? "avc1.4d0028" : "") + "\",\"maxFrameRate\":\"" + MirrorFps + (ChromeLike >= 2 ? "" : "/1") + "\",\"maxBitRate\":" + (ChromeLike >= 2 ? Math.Min(MirrorKbps, 5000) * 1000 : MirrorKbps * 1000)
+                + "\"timeBase\":\"1/90000\",\"channels\":1,\"codecParameter\":\"" + (ChromeLike >= 2 ? (MirrorFps > 30 ? "avc1.4d002a" : "avc1.4d0028") : "") + "\",\"maxFrameRate\":\"" + MirrorFps + (ChromeLike >= 2 ? "" : "/1") + "\",\"maxBitRate\":" + MirrorKbps * 1000
                 + ",\"protection\":\"\",\"profile\":\"\",\"level\":\"\",\"errorRecoveryMode\":\"\",\"resolutions\":[{\"width\":" + w + ",\"height\":" + h + "}]}");
             if (AudioOnly && sb[sb.Length - 1] == ',') sb.Length--;
             sb.Append("]}}");
@@ -8103,6 +8235,7 @@ namespace BatteryFloat
             {
                 var opts = new FfOpts();
                 opts.CopyVideo = copy;
+                opts.HdrTrc = finfo != null && finfo.Hdr ? finfo.Transfer : null;
                 opts.Encoder = copy ? "libx264" : (TestVideo != null || ForceConvert && Ffmpeg != null ? "libx264" : CastFfmpeg.PickEncoder(ff));
                 FileOpts = opts; FileFfmpeg = ff; FileCopy = copy;
                 try
@@ -9033,7 +9166,7 @@ namespace BatteryFloat
                 CastMute.RestoreStale();
                 string name = args[2].ToLowerInvariant();
                 int secs = Math.Max(3, Math.Min(600, int.Parse(args[3])));
-                bool mirror = args[4] == "mirror" || args[4] == "mirror-sync" || args[4] == "mirror-loop" || args[4] == "mirror-audio" || args[4] == "mirror-audio0", mscreen = args[4] == "mirror-screen" || args[4] == "mirror-screen-sine" || args[4] == "mirror-win";
+                bool mirror = args[4] == "mirror" || args[4] == "mirror-q" || args[4] == "mirror-sync" || args[4] == "mirror-loop" || args[4] == "mirror-audio" || args[4] == "mirror-audio0", mscreen = args[4] == "mirror-screen" || args[4] == "mirror-screen-sine" || args[4] == "mirror-win";
                 if (mirror || mscreen) CastSession.Engine = "mirror";
                 if (args[4] == "clock") CastSession.Engine = "chrome";
                 bool live = args[4] == "live" || mirror, clock = args[4] == "clock";
@@ -9081,6 +9214,15 @@ namespace BatteryFloat
                     s.SyncStamps = true;
                     s.TestVideo = "nullsrc=size=1280x720:rate=30,geq=lum='if(lt(mod(T,1),0.09),235,16)':cb=128:cr=128";
                 }
+                if (args[4] == "mirror-q")
+                {
+                    // the picture-quality run: 1920x1080 at the cast's frame rate (BF_FPS, default the preset's), a bar sweeping across at speed, a frame counter, a white
+                    // strip that flashes for 0.1 s every second together with a beep of BF_TONE Hz; the encoder is the one a real cast would use (BF_ENC to pin one)
+                    string ffq = s.Ffmpeg ?? CastFfmpeg.Find();
+                    s.MirrorEncoder = Environment.GetEnvironmentVariable("BF_ENC") ?? (ffq == null ? "x264" : CastMirrorEnc.Pick(ffq, s.MirrorFps, s.MirrorKbps));
+                    s.TestVideo = "testsrc2=size=1920x1080:rate=" + s.MirrorFps + ",drawbox=x=0:y=0:w=iw:h=60:color=white:t=fill:enable='lt(mod(t,1),0.1)'";
+                    L("quality run: " + s.MirrorFps + " fps, " + s.MirrorKbps + " kbps, encoder " + s.MirrorEncoder + ", tone " + (Environment.GetEnvironmentVariable("BF_TONE") ?? "440") + " Hz");
+                }
                 if (args[4] == "mirror-loop") s.ForceLoopback = true;
                 if (args[4] == "mirror-audio") { s.AudioOnly = true; s.AudioApp = true; }
                 if (args[4] == "mirror-audio0") s.AudioOnly = true;
@@ -9111,6 +9253,14 @@ namespace BatteryFloat
                         if (s.Snd != null) L("mirror " + s.Snd.Stats() + " rxRtcp=" + s.Snd.RxPackets);
                     }
                     rc = 0;
+                    if (args[4] == "mirror-q" && s.Snd != null && s.Pipe != null)
+                    {
+                        // what the TV really received: frames sent / played (the receiver's own event log) per second, the share it asked again for, its acks
+                        CsStream vq = s.Snd.Streams.FirstOrDefault(x => x.Name == "video");
+                        double sec = Math.Max(1, play.ElapsedMilliseconds / 1000.0 - 1);
+                        if (vq != null)
+                            L("RESULT " + s.MirrorFps + " fps/" + s.MirrorKbps + " kbps/" + s.MirrorKind + ": sent " + vq.Frames + " frames = " + (vq.Frames / sec).ToString("0.0") + " fps, " + (vq.Octets * 8 / sec / 1e6).ToString("0.0") + " Mbit/s; TV played " + vq.PlayN + " frames = " + (vq.PlayN / sec).ToString("0.0") + " fps (late mean " + (vq.PlayN > 0 ? (vq.PlaySum / vq.PlayN).ToString("0") : "-") + " ms, max " + vq.PlayMax + "); packets " + vq.Packets + ", asked again " + vq.Nacks + ", resent " + vq.Retransmits + "; acked up to frame " + vq.Checkpoint + " of " + vq.NextFrame + "; encoder fps " + s.VideoFpsNow.ToString("0.0") + "; quality " + s.Tier + (s.QualityNote.Length > 0 ? " [" + s.QualityNote + "]" : ""));
+                    }
                 }
                 if (s.Snd != null) lock (s.Snd.RtcpSeen) foreach (var kv in s.Snd.RtcpSample) L("RTCP " + kv.Key + " " + kv.Value);
                 if (s.Pipe != null) L("ffmpeg stderr: " + s.Pipe.LastError);
