@@ -1289,6 +1289,100 @@ namespace BatteryFloat
             Ok("live tone: loopback hears a -60 dBFS tone played on this PC (peak " + la.Peak.ToString("0.0000") + ", " + la.Frames + " real frames, " + la.Packets + " packets, " + la.FlaggedSilent + " flagged silent)", la.Frames > 0 && la.Peak > 0.0005f);
         }
 
+
+        // ---- which process makes a window's sound: made-up process tables (the cases Roy's PC can have), then a real other process playing a quiet tone
+        static void AppAudioUnit()
+        {
+            ProcTable T; string how; List<int> fam;
+            // Chrome: the window belongs to a child of the browser process (or the browser itself): the root is the browser
+            T = new ProcTable();
+            T.Add(100, 4, "explorer.exe", null, 10); T.Add(200, 100, "chrome.exe", null, 20); T.Add(201, 200, "chrome.exe", null, 21); T.Add(202, 201, "chrome.exe", null, 22);
+            Ok("app audio: a window owned by a Chrome child resolves to the browser's root process", AudioTarget.Resolve(202, 0, T, out how, out fam) == 200, how);
+            Ok("app audio: a window owned by the root itself stays", AudioTarget.Resolve(200, 0, T, out how, out fam) == 200, how);
+            // a reused pid: the "parent" is a NEWER process, not the parent
+            T = new ProcTable(); T.Add(300, 301, "vlc.exe", null, 50); T.Add(301, 4, "vlc.exe", null, 90);
+            Ok("app audio: a parent pid that is newer than the child (a reused pid) is not climbed to", AudioTarget.Resolve(300, 0, T, out how, out fam) == 300, how);
+            // a Store (UWP) window: ApplicationFrameHost owns it, the app is the CoreWindow's process (Movies & TV: Video.UI.exe)
+            T = new ProcTable();
+            T.Add(400, 4, "ApplicationFrameHost.exe", "Microsoft.Windows.ApplicationFrameHost_8wekyb3d8bbwe", 10); T.Add(410, 1, "Video.UI.exe", "Microsoft.ZuneVideo_8wekyb3d8bbwe", 30);
+            Ok("app audio: a Store window resolves to the app's process (Video.UI.exe), not ApplicationFrameHost", AudioTarget.Resolve(400, 410, T, out how, out fam) == 410, how);
+            Ok("app audio: ApplicationFrameHost with no app window inside gives nothing (the cast takes the whole PC)", AudioTarget.Resolve(400, 0, T, out how, out fam) == 0, how);
+            // the new Media Player: a packaged WinUI app; its helper was started by the system, outside its tree: reported as another root of the package
+            T = new ProcTable();
+            T.Add(500, 1, "Microsoft.Media.Player.exe", "Microsoft.ZuneMusic_8wekyb3d8bbwe", 30); T.Add(501, 1, "Microsoft.Media.Player.exe", "Microsoft.ZuneMusic_8wekyb3d8bbwe", 31);
+            T.Add(502, 500, "Microsoft.Media.Player.Helper.exe", "Microsoft.ZuneMusic_8wekyb3d8bbwe", 32);
+            Ok("app audio: a packaged app's helper outside its tree is listed as another root; one inside it is not", AudioTarget.Resolve(500, 0, T, out how, out fam) == 500 && fam.Count == 1 && fam[0] == 501, how);
+            Ok("app audio: the whole-PC switch needs 3 s of silence from the app AND a signal on the PC", !AudioTarget.SwitchToWholePc(2.0, 0, 0.1f) && !AudioTarget.SwitchToWholePc(5.0, 100, 0.1f) && !AudioTarget.SwitchToWholePc(5.0, 0, 0.0001f) && AudioTarget.SwitchToWholePc(3.5, 0, 0.05f));
+            // the real table of this PC: this process resolves to itself or its top parent of the same program, with its package (if any) read
+            string h2 = ""; List<int> f2;
+            int me = Process.GetCurrentProcess().Id;
+            ProcTable real = ProcTable.Snapshot();
+            int rr = AudioTarget.Resolve(me, 0, real, out h2, out f2);
+            Ok("app audio: the snapshot of this PC lists " + real.ByPid.Count + " processes, this one with its parent", real.Get(me) != null && real.Get(me).Ppid > 0 && real.ByPid.Count > 20 && rr > 0, h2);
+            // the cast logs: the newest is cast-last.txt, the last five are kept
+            string dir = Path.Combine(Path.GetTempPath(), "bf-logs-" + Guid.NewGuid().ToString("N").Substring(0, 6));
+            Directory.CreateDirectory(dir);
+            string lp = Path.Combine(dir, "cast-last.txt");
+            for (int i = 1; i <= 7; i++) { CastSession.RotateLogs(lp); File.WriteAllText(lp, "cast " + i); }
+            bool rot = File.ReadAllText(lp) == "cast 7" && File.ReadAllText(Path.Combine(dir, "cast-last-1.txt")) == "cast 6" && File.ReadAllText(Path.Combine(dir, "cast-last-4.txt")) == "cast 3" && !File.Exists(Path.Combine(dir, "cast-last-5.txt"));
+            Ok("cast log: the last five casts are kept (cast-last.txt .. cast-last-4.txt), older ones are dropped", rot, string.Join(",", Directory.GetFiles(dir).Select(Path.GetFileName).ToArray()));
+            try { Directory.Delete(dir, true); } catch { }
+        }
+
+        static void AppAudioTests()
+        {
+            AppAudioUnit();
+            string ffmpeg = CastFfmpeg.Find();
+            string ffplay = ffmpeg == null ? null : Path.Combine(Path.GetDirectoryName(ffmpeg), "ffplay.exe");
+            if (ffplay == null || !File.Exists(ffplay)) { Skip("live app audio: another process's sound", "needs ffplay next to ffmpeg"); return; }
+            CastMute.PathOverride = Path.Combine(Path.GetTempPath(), "bf-mute-" + Guid.NewGuid().ToString("N").Substring(0, 6) + ".txt");
+            Process tone = null, parent = null;
+            try
+            {
+                bool muted = CastMute.On();   // quiet tone, and the PC is muted while it plays: nothing is heard
+                string src = "sine=frequency=440:duration=9,volume=0.05";
+                // 1. a capture of the tone's own process, started BEFORE the tone exists (the app starts playing later)
+                var cap = new LoopbackAudio(); var sink = new MemoryStream();
+                // the pid is only known once the process exists: start it silent-first by launching the capture on a placeholder, then retarget
+                var silent = Process.Start(new ProcessStartInfo("ping", "-n 30 127.0.0.1") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardOutput = true });
+                cap.ProcessId = silent.Id;
+                if (!cap.Start(sink)) { Skip("live app audio", cap.Error); silent.Kill(); return; }
+                Thread.Sleep(600);
+                // 2. the "app": cmd.exe -> ffplay (the sound comes from a CHILD of the window's process)
+                var psi = new ProcessStartInfo("cmd.exe", "/c \"\"" + ffplay + "\" -nodisp -autoexit -loglevel quiet -f lavfi -i \"" + src + "\"\"") { UseShellExecute = false, CreateNoWindow = true };
+                parent = Process.Start(psi);
+                Thread.Sleep(1500);
+                var snap = ProcTable.Snapshot();
+                var kid = snap.ByPid.Values.FirstOrDefault(x => x.Ppid == parent.Id && x.Exe.Equals("ffplay.exe", StringComparison.OrdinalIgnoreCase));
+                Ok("live app audio: the snapshot sees the tone player as a child of the app process", kid != null, kid == null ? "no child" : kid.Pid.ToString());
+                // the capture of an unrelated (silent) process hears nothing while the tone plays; a whole-PC probe hears it
+                var probe = new LoopbackAudio(); probe.ProcessId = Process.GetCurrentProcess().Id; probe.Exclude = true;
+                probe.Start(Stream.Null);
+                Thread.Sleep(1500);
+                Ok("live app audio: a capture of the wrong process stays silent (" + cap.NonSilentFrames + " frames) while the PC plays (probe peak " + probe.Peak.ToString("0.000") + ")", cap.NonSilentFrames == 0 && probe.Peak > 0.002f);
+                Ok("live app audio: ...which is exactly the case the whole-PC switch is for", AudioTarget.SwitchToWholePc(3.5, cap.NonSilentFrames, probe.Peak));
+                // 3. fix the target to the app's root: the child's sound is in its tree
+                long before = cap.NonSilentFrames;
+                cap.Retarget(parent.Id, false);
+                bool heard = WaitFor(() => cap.NonSilentFrames > before + 4800, 3000);
+                Ok("live app audio: retargeted to the app's root process the capture hears its child's tone (the tree is taken)", heard, cap.NonSilentFrames + " frames");
+                // 4. and the whole-PC fallback also hears it, without a gap in the stream
+                long len0 = sink.Length;
+                cap.Retarget(Process.GetCurrentProcess().Id, true);
+                Thread.Sleep(1200);
+                Ok("live app audio: switched to the whole PC the capture keeps delivering (" + (sink.Length - len0) + " bytes in 1.2 s, about 48 kHz stereo float = " + (48000 * 8 * 12 / 10) + ")", sink.Length - len0 > 48000 * 8 * 8 / 10);
+                cap.Stop(); probe.Stop();
+                try { silent.Kill(); } catch { }
+            }
+            catch (Exception ex) { Ok("live app audio ran", false, ex.Message); }
+            finally
+            {
+                foreach (Process x in new[] { tone, parent }) try { if (x != null && !x.HasExited) x.Kill(); } catch { }
+                foreach (Process x in Process.GetProcessesByName("ffplay")) try { x.Kill(); } catch { }
+                CastMute.Off(); try { File.Delete(CastMute.PathOverride); } catch { } CastMute.PathOverride = null;
+            }
+        }
+
         // the default playback device is muted for a screen cast: the loopback must still hear what is played, and the mute must be undone
         static void MuteTest()
         {
@@ -1347,6 +1441,37 @@ namespace BatteryFloat
                 }
             }
             catch { }
+            // the guard: Windows' volume keys clear the mute and raise the volume; the cast puts both back and hands the change to the TV
+            try
+            {
+                float? v0 = CastMute.Volume();
+                if (v0.HasValue && CastMute.On())
+                {
+                    var deltas = new List<float>();
+                    CastMute.StartGuard(delegate (float d) { lock (deltas) deltas.Add(d); });
+                    Ok("live mute guard: starts with the device muted by us", CastMute.Guarding && CastMute.IsMuted() == true);
+                    var sw = Stopwatch.StartNew();
+                    CastMute.Poke(false, null);   // the mute key, from "another process"
+                    bool re = WaitFor(() => CastMute.IsMuted() == true, 2500);
+                    Ok("live mute guard: an unmute from outside is muted again at once (" + sw.ElapsedMilliseconds + " ms)", re && sw.ElapsedMilliseconds < 1600);
+                    float step = v0.Value > 0.5f ? -0.08f : 0.08f;
+                    CastMute.Poke(false, v0.Value + step);   // a volume key while muted: unmute + a step
+                    bool put = WaitFor(() => CastMute.IsMuted() == true && Math.Abs((CastMute.Volume() ?? -1) - v0.Value) < 0.02f, 2500);
+                    float got = 0; lock (deltas) if (deltas.Count > 0) got = deltas[0];
+                    Ok("live mute guard: the PC's volume is put back and the change (" + got.ToString("0.00") + ") is handed on for the TV", put && deltas.Count >= 1 && Math.Sign(got) == Math.Sign(step) && Math.Abs(got - step) < 0.03f, "volume " + CastMute.Volume() + " was " + v0 + ", deltas " + deltas.Count);
+                    CastMute.Off();
+                    Ok("live mute guard: Off() ends the guard and leaves the device unmuted at its own volume, no note", !CastMute.Guarding && CastMute.IsMuted() == false && Math.Abs((CastMute.Volume() ?? -1) - v0.Value) < 0.02f && !CastMute.Active, "volume " + CastMute.Volume() + " was " + v0);
+                    CastMute.Poke(false, v0.Value);
+                    // a crash with the guard running: the note is on disk, the next start restores it (the guard thread dies with the process)
+                    if (CastMute.On())
+                    {
+                        CastMute.RestoreStale();
+                        Ok("live mute guard: a crash restore (RestoreStale) also ends the guard and unmutes", !CastMute.Guarding && CastMute.IsMuted() == false && !CastMute.Active);
+                    }
+                }
+                else Skip("live mute guard", "the playback device is already muted or cannot be read");
+            }
+            catch (Exception ex) { Ok("live mute guard ran", false, ex.Message); }
             }
             finally { CastMute.Off(); try { File.Delete(CastMute.PathOverride); } catch { } CastMute.PathOverride = null; }
         }
@@ -1356,6 +1481,7 @@ namespace BatteryFloat
         static void LiveTests()
         {
             MuteTest();
+            AppAudioTests();
             Native.SetProcessDPIAware();   // physical pixels, as the widget runs (a non-aware process sees 1440x900 where ddagrab delivers 2880x1800)
             string ff = CastFfmpeg.Find();
             if (ff == null) { Skip("live: capture", "no ffmpeg"); }

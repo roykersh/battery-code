@@ -3268,7 +3268,7 @@ namespace BatteryFloat
             if (state == "casting")
             {
                 castState = "casting";
-                Notice(sess.Target.File != null ? msg : "Casting " + (sess.Target.Screen ? "the screen" : sess.Target.Label) + " to " + sess.Tv.Name + (sess.AudioIncluded || sess.EngineUsed == "chrome" ? "" : " (no sound)"));
+                Notice(sess.Target.File != null ? msg : "Casting " + (sess.Target.Screen ? "the screen" : sess.Target.Label) + " to " + sess.Tv.Name + (sess.AudioScope == "whole PC" && sess.AudioIncluded ? " (sound of the whole PC)" : (sess.AudioIncluded || sess.EngineUsed == "chrome" ? "" : " (no sound)")));
             }
             else if (state == "stopped" || state == "error")
             {
@@ -4972,6 +4972,108 @@ namespace BatteryFloat
         public static CastTarget ForFile(string path) { var t = new CastTarget(); t.Screen = false; t.File = path; t.App = Path.GetFileName(path); return t; }
     }
 
+    // Which processes make the sound of a window? Windows' per-process loopback takes one process and its CHILDREN, so the window's owner is not
+    // always right: a Store / UWP window belongs to ApplicationFrameHost.exe and its app is the process of its CoreWindow child; a window can
+    // belong to a child of the process the sound comes from; a packaged app may run helpers that are not its children (they share its package).
+    // AudioTarget.Resolve turns a window into the root process whose tree the capture should take, from a process table (a snapshot of the PC,
+    // or a made-up one in the tests).
+    sealed class ProcTable
+    {
+        public sealed class P { public int Pid, Ppid; public string Exe = "", Pkg; public long Start; }
+        public readonly Dictionary<int, P> ByPid = new Dictionary<int, P>();
+        public void Add(int pid, int ppid, string exe, string pkg, long start) { ByPid[pid] = new P { Pid = pid, Ppid = ppid, Exe = exe ?? "", Pkg = pkg, Start = start }; }
+        public P Get(int pid) { P p; return ByPid.TryGetValue(pid, out p) ? p : null; }
+        // the parent, when it is really the parent (a reused pid is a newer process than its "child")
+        public P Parent(P c) { P p = Get(c.Ppid); return p != null && p.Pid != c.Pid && p.Start <= c.Start ? p : null; }
+
+        [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+        struct PE { public uint size, usage, pid; public IntPtr heap; public uint module, threads, ppid; public int pri; public uint flags; [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string exe; }
+        [DllImport("kernel32.dll")] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32FirstW(IntPtr h, ref PE e);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool Process32NextW(IntPtr h, ref PE e);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        [DllImport("kernel32.dll")] static extern IntPtr OpenProcess(uint access, bool inherit, uint pid);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern int GetPackageFamilyName(IntPtr h, ref uint len, StringBuilder name);
+        [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr h, out long c, out long e, out long k, out long u);
+
+        public static ProcTable Snapshot()
+        {
+            var t = new ProcTable();
+            IntPtr h = CreateToolhelp32Snapshot(2, 0);   // TH32CS_SNAPPROCESS
+            if (h == IntPtr.Zero || h == new IntPtr(-1)) return t;
+            try
+            {
+                var e = new PE(); e.size = (uint)Marshal.SizeOf(typeof(PE));
+                for (bool ok = Process32FirstW(h, ref e); ok; ok = Process32NextW(h, ref e))
+                {
+                    string pkg = null; long start = 0;
+                    IntPtr ph = OpenProcess(0x1000, false, e.pid);   // PROCESS_QUERY_LIMITED_INFORMATION
+                    if (ph != IntPtr.Zero)
+                    {
+                        try
+                        {
+                            uint len = 256; var sb = new StringBuilder(256);
+                            if (GetPackageFamilyName(ph, ref len, sb) == 0) pkg = sb.ToString();
+                            long c, x, k, u; if (GetProcessTimes(ph, out c, out x, out k, out u)) start = c;
+                        }
+                        catch { }
+                        finally { CloseHandle(ph); }
+                    }
+                    t.Add((int)e.pid, (int)e.ppid, e.exe, pkg, start);
+                }
+            }
+            finally { CloseHandle(h); }
+            return t;
+        }
+    }
+
+    static class AudioTarget
+    {
+        // windowPid: who owns the window; corePid: the pid of its Windows.UI.Core.CoreWindow child (0 = none). Returns the root pid to capture (0 = none
+        // found: the caller falls back to the whole PC) and says how in `how`; `family` lists the other roots of the same package (helpers outside the tree).
+        public static int Resolve(int windowPid, int corePid, ProcTable t, out string how, out List<int> family)
+        {
+            family = new List<int>();
+            ProcTable.P w = t.Get(windowPid);
+            if (w == null) { how = "window process " + windowPid + " not found"; return 0; }
+            how = w.Exe + " (" + windowPid + ")";
+            ProcTable.P cur = w;
+            if (w.Exe.Equals("ApplicationFrameHost.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                ProcTable.P core = corePid > 0 && corePid != windowPid ? t.Get(corePid) : null;
+                if (core == null) { how += ": a Store app's frame with no app window inside it"; return 0; }
+                how += " -> app " + core.Exe + " (" + core.Pid + ")";
+                cur = core;
+            }
+            // up to the top of the family of processes with the same program (a window owned by a child of the main process)
+            while (true)
+            {
+                ProcTable.P par = t.Parent(cur);
+                if (par == null || !par.Exe.Equals(cur.Exe, StringComparison.OrdinalIgnoreCase)) break;
+                how += " -> parent " + par.Pid;
+                cur = par;
+            }
+            // a packaged app: its other processes (helpers started by the system, not by the app) share the package; they are other roots
+            if (cur.Pkg != null)
+                foreach (ProcTable.P o in t.ByPid.Values)
+                {
+                    if (o.Pid == cur.Pid || o.Pkg == null || !o.Pkg.Equals(cur.Pkg, StringComparison.OrdinalIgnoreCase)) continue;
+                    ProcTable.P par = t.Parent(o);
+                    if (par != null && par.Pkg != null && par.Pkg.Equals(cur.Pkg, StringComparison.OrdinalIgnoreCase)) continue;   // inside another root's tree
+                    family.Add(o.Pid);
+                }
+            if (family.Count > 0) how += "; same package, other roots: " + string.Join(",", family.Select(x => x + " " + t.Get(x).Exe).ToArray());
+            return cur.Pid;
+        }
+
+        // the decision that moves a window cast to the sound of the whole PC: its own process tree gave only silence for a while
+        // although something else on the PC is playing (the app's sound comes from a process outside its tree)
+        public static bool SwitchToWholePc(double secondsRunning, long scopedNonSilentFrames, float wholePeak)
+        {
+            return secondsRunning >= 3.0 && scopedNonSilentFrames == 0 && wholePeak > 0.002f;
+        }
+    }
+
     static class CastWin
     {
         delegate bool EnumProc(IntPtr h, IntPtr lp);
@@ -4991,6 +5093,23 @@ namespace BatteryFloat
         static readonly string[] ShellClasses = { "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "Progman", "WorkerW", "NotifyIconOverflowWindow",
             "TopLevelWindowForOverflowXamlIsland", "XamlExplorerHostIslandWindow", "Windows.UI.Core.CoreWindow", "#32768" };
 
+        [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, EnumProc cb, IntPtr lp);
+        // a Store (UWP) window sits in an ApplicationFrameHost window: the app's own window is a child of class Windows.UI.Core.CoreWindow in another process
+        public static int CoreWindowPid(IntPtr top)
+        {
+            int found = 0; int own = PidOf(top);
+            try
+            {
+                EnumChildWindows(top, delegate (IntPtr c, IntPtr lp)
+                {
+                    if (Class(c) == "Windows.UI.Core.CoreWindow") { int pid = PidOf(c); if (pid != own && pid > 0) { found = pid; return false; } }
+                    return true;
+                }, IntPtr.Zero);
+            }
+            catch { }
+            return found;
+        }
+        public static string ExeOf(int pid) { try { return Process.GetProcessById(pid).ProcessName + ".exe"; } catch { return "?"; } }
         public static int PidOf(IntPtr h) { try { uint pid; GetWindowThreadProcessId(h, out pid); return (int)pid; } catch { return 0; } }
         public static string Title(IntPtr h) { var sb = new StringBuilder(260); GetWindowTextW(h, sb, 260); return sb.ToString().Trim(); }
         static string Class(IntPtr h) { var sb = new StringBuilder(128); GetClassNameW(h, sb, 128); return sb.ToString(); }
@@ -5952,11 +6071,27 @@ namespace BatteryFloat
         [PreserveSig] int GetNextPacketSize(out uint frames);
     }
 
+    [ComImport, Guid("657804FA-D6AD-4496-8A60-352752AF4F89"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+    interface IAudioEndpointVolumeCallback { [PreserveSig] int OnNotify(IntPtr notify); }
+
+    // only wakes the guard thread: nothing is called back into the audio engine from inside the notification
+    sealed class VolCallback : IAudioEndpointVolumeCallback
+    {
+        public readonly AutoResetEvent Wake;
+        public VolCallback(AutoResetEvent w) { Wake = w; }
+        public int OnNotify(IntPtr notify)
+        {
+            try { if (notify != IntPtr.Zero && (Guid)Marshal.PtrToStructure(notify, typeof(Guid)) == CastMute.Ctx) return 0; } catch { }   // our own change
+            Wake.Set();
+            return 0;
+        }
+    }
+
     [ComImport, Guid("5CDF2C82-841E-4546-9722-0CF74078229A"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
     interface IAudioEndpointVolume
     {
-        [PreserveSig] int RegisterControlChangeNotify(IntPtr n);
-        [PreserveSig] int UnregisterControlChangeNotify(IntPtr n);
+        [PreserveSig] int RegisterControlChangeNotify(IAudioEndpointVolumeCallback n);
+        [PreserveSig] int UnregisterControlChangeNotify(IAudioEndpointVolumeCallback n);
         [PreserveSig] int GetChannelCount(out uint c);
         [PreserveSig] int SetMasterVolumeLevel(float db, ref Guid ctx);
         [PreserveSig] int SetMasterVolumeLevelScalar(float level, ref Guid ctx);
@@ -6025,6 +6160,10 @@ namespace BatteryFloat
 
         public static bool Active { get { try { return File.Exists(File_()); } catch { return false; } } }
 
+        public static readonly Guid Ctx = new Guid("5B1B6F0E-2C0A-4C3B-9D11-BA77E40C0A11");   // marks our own mute / volume changes: the guard ignores them
+        static MuteGuard guard;
+        static string lastId; static float lastVol = -1;
+
         // mute the default playback device unless it is muted already; true = it is muted now (by us)
         public static bool On()
         {
@@ -6039,10 +6178,12 @@ namespace BatteryFloat
                         bool muted; if (vol.GetMute(out muted) != 0) return false;
                         if (muted) return false;                       // Roy's own mute: not ours to undo
                         string id; if (dev.GetId(out id) != 0 || id == null) return false;
+                        float v; if (vol.GetMasterVolumeLevelScalar(out v) != 0) v = -1;
                         Directory.CreateDirectory(Path.GetDirectoryName(File_()));
-                        File.WriteAllText(File_(), id);                // first the note, then the change
-                        Guid g = NoCtx;
+                        File.WriteAllText(File_(), id + "|" + v.ToString("0.####", CultureInfo.InvariantCulture) + Environment.NewLine);   // first the note, then the change
+                        Guid g = Ctx;
                         if (vol.SetMute(true, ref g) != 0) { try { File.Delete(File_()); } catch { } return false; }
+                        lastId = id; lastVol = v;
                         return true;
                     }
                     finally { Free(vol, dev, en); }
@@ -6050,27 +6191,178 @@ namespace BatteryFloat
             }
         }
 
+        // While a cast runs: the PC stays muted whatever Windows' volume keys / slider do (they clear the mute), the volume the PC had is put back
+        // after every change (the change is handed to onVolume as a fraction, for the TV's volume), and a new default playback device (headphones
+        // plugged in...) is muted too and put back at the end like the first. A cast mutes the PC because the sound is on the TV; cast_mute_pc=off
+        // keeps the PC's sound. Needs On() to have returned true. The guard is one thread that exists only while the cast does.
+        public static void StartGuard(Action<float> onVolume)
+        {
+            lock (lk) { if (guard != null) return; guard = new MuteGuard(lastId, lastVol, onVolume); guard.Start(); }
+        }
+        public static bool Guarding { get { return guard != null; } }
+
+        internal static void NoteAdd(string id, float vol)
+        {
+            lock (lk) { try { File.AppendAllText(File_(), id + "|" + vol.ToString("0.####", CultureInfo.InvariantCulture) + Environment.NewLine); } catch { } }
+        }
+
+        // the tests play Roy: a change of mute / volume from "another process" (a different context than ours) on the default device
+        internal static bool Poke(bool? mute, float? volume)
+        {
+            return OnMta<bool>(delegate ()
+            {
+                IMMDeviceEnumerator en; IMMDevice dev; IAudioEndpointVolume vol;
+                if (!Open(null, out en, out dev, out vol)) return false;
+                try
+                {
+                    Guid g = new Guid("11111111-2222-3333-4444-555555555555");
+                    if (mute.HasValue && vol.SetMute(mute.Value, ref g) != 0) return false;
+                    if (volume.HasValue && vol.SetMasterVolumeLevelScalar(volume.Value, ref g) != 0) return false;
+                    return true;
+                }
+                finally { Free(vol, dev, en); }
+            }, false);
+        }
+        public static float? Volume()
+        {
+            return OnMta<float?>(delegate ()
+            {
+                IMMDeviceEnumerator en; IMMDevice dev; IAudioEndpointVolume vol;
+                if (!Open(null, out en, out dev, out vol)) return null;
+                try { float v; return vol.GetMasterVolumeLevelScalar(out v) == 0 ? (float?)v : null; } finally { Free(vol, dev, en); }
+            }, null);
+        }
+
         // put back what On() changed (no-op when it changed nothing); true = the device is not muted by us any more
         public static bool Off()
         {
+            MuteGuard g0;
+            lock (lk) { g0 = guard; guard = null; }
+            if (g0 != null) g0.Stop();
             lock (lk)
             {
-                string id;
-                try { if (!File.Exists(File_())) return true; id = File.ReadAllText(File_()).Trim(); } catch { return true; }
-                bool ok = OnMta<bool>(delegate ()
+                string[] lines;
+                try { if (!File.Exists(File_())) return true; lines = File.ReadAllLines(File_()); } catch { return true; }
+                bool all = true;
+                foreach (string line in lines)
                 {
-                    IMMDeviceEnumerator en; IMMDevice dev; IAudioEndpointVolume vol;
-                    if (!Open(id.Length > 0 ? id : null, out en, out dev, out vol)) return true;   // the device is gone: nothing to restore
-                    try { Guid g = NoCtx; return vol.SetMute(false, ref g) == 0; }
-                    finally { Free(vol, dev, en); }
-                }, false);
-                if (ok) try { File.Delete(File_()); } catch { }
-                return ok;
+                    string t = line.Trim();
+                    if (t.Length == 0) continue;
+                    string id = t; float saved = -1;
+                    int bar = t.IndexOf('|');
+                    if (bar >= 0) { id = t.Substring(0, bar); float.TryParse(t.Substring(bar + 1), NumberStyles.Float, CultureInfo.InvariantCulture, out saved); }
+                    bool ok = OnMta<bool>(delegate ()
+                    {
+                        IMMDeviceEnumerator en; IMMDevice dev; IAudioEndpointVolume vol;
+                        if (!Open(id.Length > 0 ? id : null, out en, out dev, out vol)) return true;   // the device is gone: nothing to restore
+                        try
+                        {
+                            Guid g = Ctx;
+                            float cur;
+                            if (saved >= 0 && vol.GetMasterVolumeLevelScalar(out cur) == 0 && Math.Abs(cur - saved) > 0.0005f) vol.SetMasterVolumeLevelScalar(saved, ref g);
+                            return vol.SetMute(false, ref g) == 0;
+                        }
+                        finally { Free(vol, dev, en); }
+                    }, false);
+                    if (!ok) all = false;
+                }
+                if (all) try { File.Delete(File_()); } catch { }
+                return all;
             }
         }
 
         // the widget just started: an earlier run may have died while the PC was muted for a cast
         public static void RestoreStale() { try { if (Active) Off(); } catch { } }
+    }
+
+    // the thread behind CastMute.StartGuard: holds the endpoint(s) muted, wakes on Windows' change notifications and once a second to look for a new default device
+    sealed class MuteGuard
+    {
+        sealed class Ep { public string Id; public IMMDevice Dev; public IAudioEndpointVolume Vol; public VolCallback Cb; public float Saved; }
+        readonly List<Ep> eps = new List<Ep>();
+        readonly AutoResetEvent wake = new AutoResetEvent(false);
+        readonly ManualResetEvent stop = new ManualResetEvent(false);
+        readonly string firstId; readonly float firstVol; readonly Action<float> onVol;
+        Thread th;
+        public int Remutes, Followed;
+
+        public MuteGuard(string id, float vol, Action<float> onVolume) { firstId = id; firstVol = vol; onVol = onVolume; }
+
+        public void Start()
+        {
+            th = new Thread(Run);
+            th.SetApartmentState(ApartmentState.MTA); th.IsBackground = true; th.Name = "cast-mute-guard"; th.Start();
+        }
+
+        public void Stop()
+        {
+            stop.Set();
+            Thread t = th;
+            if (t != null && t != Thread.CurrentThread) t.Join(3000);
+        }
+
+        void Attach(IMMDeviceEnumerator en, string id, float saved, bool alreadyMuted)
+        {
+            IMMDevice dev; IAudioEndpointVolume vol;
+            if (en.GetDevice(id, out dev) != 0 || dev == null) return;
+            object o; Guid iid = new Guid("5CDF2C82-841E-4546-9722-0CF74078229A");
+            if (dev.Activate(ref iid, 23, IntPtr.Zero, out o) != 0) { Marshal.ReleaseComObject(dev); return; }
+            vol = (IAudioEndpointVolume)o;
+            if (!alreadyMuted)
+            {
+                bool m; if (vol.GetMute(out m) != 0 || m) { Marshal.ReleaseComObject(vol); Marshal.ReleaseComObject(dev); return; }   // muted by the user: not ours
+                float v; if (vol.GetMasterVolumeLevelScalar(out v) != 0) v = -1;
+                saved = v;
+                CastMute.NoteAdd(id, v);                                  // the note first, then the change
+                Guid g = CastMute.Ctx; vol.SetMute(true, ref g);
+                Followed++;
+            }
+            var ep = new Ep { Id = id, Dev = dev, Vol = vol, Saved = saved, Cb = new VolCallback(wake) };
+            vol.RegisterControlChangeNotify(ep.Cb);
+            eps.Add(ep);
+        }
+
+        void Run()
+        {
+            IMMDeviceEnumerator en = null;
+            try
+            {
+                en = (IMMDeviceEnumerator)new MMDeviceEnumeratorCom();
+                if (firstId != null) Attach(en, firstId, firstVol, true);
+                string lastDefault = firstId;
+                while (true)
+                {
+                    int w = WaitHandle.WaitAny(new WaitHandle[] { stop, wake }, 1000);
+                    if (w == 0) break;
+                    foreach (Ep ep in eps)
+                    {
+                        bool m;
+                        if (ep.Vol.GetMute(out m) == 0 && !m) { Guid g = CastMute.Ctx; ep.Vol.SetMute(true, ref g); Remutes++; }
+                        float v;
+                        if (ep.Saved >= 0 && ep.Vol.GetMasterVolumeLevelScalar(out v) == 0 && Math.Abs(v - ep.Saved) > 0.0005f)
+                        {
+                            Guid g = CastMute.Ctx; ep.Vol.SetMasterVolumeLevelScalar(ep.Saved, ref g);
+                            Action<float> cb = onVol;
+                            if (cb != null) try { cb(v - ep.Saved); } catch { }
+                        }
+                    }
+                    IMMDevice dd;
+                    if (en.GetDefaultAudioEndpoint(0, 0, out dd) == 0 && dd != null)
+                    {
+                        string id; bool got = dd.GetId(out id) == 0 && id != null;
+                        Marshal.ReleaseComObject(dd);
+                        if (got && id != lastDefault) { lastDefault = id; if (!eps.Any(x => x.Id == id)) Attach(en, id, -1, false); }
+                    }
+                }
+            }
+            catch { }
+            finally
+            {
+                foreach (Ep ep in eps) { try { ep.Vol.UnregisterControlChangeNotify(ep.Cb); } catch { } try { Marshal.ReleaseComObject(ep.Vol); Marshal.ReleaseComObject(ep.Dev); } catch { } }
+                eps.Clear();
+                if (en != null) try { Marshal.ReleaseComObject(en); } catch { }
+            }
+        }
     }
 
     // Windows 10 2004+ "process loopback": the sound of one process tree (or of everything except one), taken from the audio engine per stream
@@ -6148,6 +6440,11 @@ namespace BatteryFloat
         public long SilentFrames, Frames;
         public float Peak;          // loudest sample seen so far (the selftest uses it)
         public int FlaggedSilent, Packets;
+        public long NonSilentFrames;   // frames whose buffer had a real signal (peak above -66 dBFS): 0 after a while = this capture hears nothing
+        volatile bool retarget;
+        // switch this running capture to another process / the whole PC without a gap in the stream (silence padding goes on): the app's own
+        // process tree was silent although the PC is playing something
+        public void Retarget(int pid, bool exclude) { ProcessId = pid; Exclude = exclude; retarget = true; }
         public string Error = "";
         public string LatencyInfo = "";   // what the audio engine says about this capture's buffering (logged; the sender's stamps do not use it, see CsPipeline)
         volatile bool stop;
@@ -6262,6 +6559,18 @@ namespace BatteryFloat
                 while (!stop)
                 {
                     uint pkt;
+                    if (retarget)
+                    {
+                        retarget = false;
+                        try { client.Stop(); } catch { }
+                        Release(cap); Release(client); Release(dev); Release(en);
+                        en = null; dev = null; client = null; cap = null;
+                        if (!OpenClient(out en, out dev, out client)) break;
+                        object o2;
+                        if (client.GetService(ref ci, out o2) != 0) break;
+                        cap = (IAudioCaptureClient)o2;
+                        if (client.Start() != 0) break;
+                    }
                     if (cap.GetNextPacketSize(out pkt) != 0) break;
                     if (pkt > 0)
                     {
@@ -6277,8 +6586,11 @@ namespace BatteryFloat
                             Packets++; if ((flags & 2) != 0) FlaggedSilent++;
                             if ((flags & 2) == 0)
                             {
-                                if (Float) { for (int k = 0; k + 4 <= bytes; k += 4) { float v = Math.Abs(BitConverter.ToSingle(tmp, k)); if (v > Peak) Peak = v; } }
-                                else { for (int k = 0; k + 2 <= bytes; k += 2) { float v = Math.Abs(BitConverter.ToInt16(tmp, k) / 32768f); if (v > Peak) Peak = v; } }
+                                float bp = 0;
+                                if (Float) { for (int k = 0; k + 4 <= bytes; k += 4) { float v = Math.Abs(BitConverter.ToSingle(tmp, k)); if (v > bp) bp = v; } }
+                                else { for (int k = 0; k + 2 <= bytes; k += 2) { float v = Math.Abs(BitConverter.ToInt16(tmp, k) / 32768f); if (v > bp) bp = v; } }
+                                if (bp > Peak) Peak = bp;
+                                if (bp > 0.0005f) NonSilentFrames += frames;
                             }
                             sink.Write(tmp, 0, bytes);
                             written += frames; Frames += frames;
@@ -7083,13 +7395,29 @@ namespace BatteryFloat
                 {
                     string t = DateTime.Now.ToString("HH:mm:ss.fff") + " T+" + (long)(DateTime.UtcNow - startedAt).TotalMilliseconds + "  " + line.Replace("\r", " ").Replace("\n", " | ");
                     if (t.Length > 1200) t = t.Substring(0, 1200) + "...";
-                    if (!logOpen) { Directory.CreateDirectory(Path.GetDirectoryName(path)); File.WriteAllText(path, "Battery Float cast log " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + Environment.NewLine, new UTF8Encoding(true)); logOpen = true; }
+                    if (!logOpen) { Directory.CreateDirectory(Path.GetDirectoryName(path)); RotateLogs(path); File.WriteAllText(path, "Battery Float cast log " + DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + Environment.NewLine, new UTF8Encoding(true)); logOpen = true; }
                     if (logBytes > 300000) return;
                     logBytes += t.Length + 2;
                     File.AppendAllText(path, t + Environment.NewLine, new UTF8Encoding(false));
                 }
                 catch { }
             }
+        }
+        // the last five casts' logs: cast-last.txt is the newest, cast-last-1.txt the one before ... cast-last-4.txt the oldest kept
+        public static void RotateLogs(string path)
+        {
+            try
+            {
+                string dir = Path.GetDirectoryName(path), stem = Path.GetFileNameWithoutExtension(path), ext = Path.GetExtension(path);
+                Func<int, string> Old = delegate (int n) { return Path.Combine(dir, stem + "-" + n + ext); };
+                for (int n = 4; n >= 1; n--)
+                {
+                    string from = n == 1 ? path : Old(n - 1), to = Old(n);
+                    if (n == 4 && File.Exists(to)) File.Delete(to);
+                    if (File.Exists(from)) { if (File.Exists(to)) File.Delete(to); File.Move(from, to); }
+                }
+            }
+            catch { }
         }
         public static int AudioOffsetMs;                  // cast_audio_offset_ms
         public static bool MutePc = true;                 // cast_mute_pc: the PC goes silent while a screen / window cast carries its sound to the TV
@@ -7106,6 +7434,46 @@ namespace BatteryFloat
             try { CastMute.Off(); } catch { }
         }
         bool pcMuted, scopedAudio;
+        public string AudioScope = "";                    // "screen", "app" (one process tree), "whole PC" (everything but this widget): what the cast's sound is
+        LoopbackAudio audioProbe; bool audioWatching;
+
+        // A window cast takes the sound of the app's process tree. When that tree stays silent for 3 s while the rest of the PC is playing, the
+        // app's sound comes from a process outside its tree: the cast moves to the whole PC's sound (the widget's own excluded) instead of silence.
+        // The second capture that listens for this runs only until the app's own capture has heard something, 60 s at most.
+        void StartAudioWatch()
+        {
+            if (AudioScope != "app" || audio == null || Demo || audioWatching) return;
+            audioWatching = true;
+            var t = new Thread(delegate ()
+            {
+                var probe = new LoopbackAudio();
+                try
+                {
+                    probe.ProcessId = Process.GetCurrentProcess().Id; probe.Exclude = true;
+                    audioProbe = probe;
+                    if (!probe.Start(Stream.Null)) { Log("AUDIO watch: no second capture (" + probe.Error + ")"); return; }
+                    var sw = Stopwatch.StartNew();
+                    while (!stopping.WaitOne(400) && sw.Elapsed.TotalSeconds < 60)
+                    {
+                        LoopbackAudio a = audio;
+                        if (a == null) return;
+                        if (a.NonSilentFrames > 0) { Log("AUDIO the app's capture hears sound (" + a.NonSilentFrames + " frames)"); return; }
+                        if (AudioTarget.SwitchToWholePc(sw.Elapsed.TotalSeconds, a.NonSilentFrames, probe.Peak))
+                        {
+                            Log("AUDIO the app's process tree is silent but the PC plays (peak " + probe.Peak.ToString("0.0000", CultureInfo.InvariantCulture) + "): switching to the sound of the whole PC");
+                            AudioScope = "whole PC";
+                            a.Retarget(Process.GetCurrentProcess().Id, true);
+                            Set("casting", Message);
+                            return;
+                        }
+                    }
+                    if (!stopping.WaitOne(0)) Log("AUDIO watch ended: the app's capture heard nothing and neither did the PC");
+                }
+                catch (Exception ex) { Log("AUDIO watch: " + ex.Message); }
+                finally { try { probe.Stop(); } catch { } audioProbe = null; }
+            });
+            t.IsBackground = true; t.Name = "cast-audio-watch"; t.Start();
+        }
         // the PC's sound for the cast: a screen cast takes everything but this app's own, a window cast only that app's process tree
         // (Windows' per-process loopback keeps delivering while the PC is muted, which the device-wide loopback does not). Older Windows
         // or a failure: the device-wide loopback, and the PC is left unmuted.
@@ -7114,8 +7482,17 @@ namespace BatteryFloat
             if (MutePc && !CastLink.LoopbackOnly && Target.File == null && !AudioOnly && (Target.Screen || Target.Hwnd != IntPtr.Zero))
             {
                 var sc = new LoopbackAudio();
-                if (Target.Screen) { sc.ProcessId = Process.GetCurrentProcess().Id; sc.Exclude = true; }
-                else sc.ProcessId = CastWin.PidOf(Target.Hwnd);
+                if (Target.Screen) { sc.ProcessId = Process.GetCurrentProcess().Id; sc.Exclude = true; AudioScope = "screen"; }
+                else
+                {
+                    string how; List<int> fam;
+                    int wpid = CastWin.PidOf(Target.Hwnd), core = CastWin.CoreWindowPid(Target.Hwnd);
+                    int root = 0;
+                    try { root = AudioTarget.Resolve(wpid, core, ProcTable.Snapshot(), out how, out fam); } catch (Exception ex) { how = "resolve failed: " + ex.Message; }
+                    Log("AUDIO target window '" + Target.Label + "' owner pid " + wpid + " (" + CastWin.ExeOf(wpid) + "), core window pid " + core + ": " + how + " => capture " + (root > 0 ? "pid " + root + " and its children" : "the whole PC"));
+                    if (root > 0) { sc.ProcessId = root; AudioScope = "app"; }
+                    else { sc.ProcessId = Process.GetCurrentProcess().Id; sc.Exclude = true; AudioScope = "whole PC"; }
+                }
                 if (sc.ProcessId > 0 && sc.Probe()) { scopedAudio = true; Log("AUDIO per-process loopback (" + (sc.Exclude ? "everything but this app" : "pid " + sc.ProcessId) + ")"); return sc; }
                 Log("AUDIO per-process loopback unavailable (" + sc.Error + "): the PC's whole sound, the PC stays unmuted");
             }
@@ -7170,8 +7547,9 @@ namespace BatteryFloat
                 State = state; Message = message;
             }
             Log("STATE " + state + "  " + message);
-            if (state == "casting") StartMediaPoll();
-            if (state == "casting" && scopedAudio && AudioIncluded && !pcMuted) { pcMuted = CastMute.On(); Log("PC " + (pcMuted ? "muted for the cast (restored when it ends)" : "left as it was")); }
+            if (state == "casting") { StartMediaPoll(); StartAudioWatch(); }
+            if (state == "casting" && scopedAudio && AudioIncluded && !pcMuted) { pcMuted = CastMute.On(); Log("PC " + (pcMuted ? "muted for the cast (kept muted while it runs; restored when it ends)" : "left as it was"));
+                if (pcMuted) CastMute.StartGuard(delegate (float d) { ForeignVolume(d); }); }
             Action<CastSession, string, string> cb = OnState;
             if (cb != null) try { cb(this, state, message); } catch { }
         }
@@ -7428,7 +7806,7 @@ namespace BatteryFloat
                     }
                     if (!AudioOnly && !pipe.VideoAlive) { Fail((Target.Screen ? "Screen capture stopped." : "The captured window closed.") + " " + pipe.LastError); return true; }
                     if ((DateTime.UtcNow - snd.LastRx).TotalSeconds > 12) { Fail("The TV stopped answering the stream."); return true; }
-                    if (tick.ElapsedMilliseconds >= 5000 && Trace != null) { tick.Restart(); Trace("STATS " + snd.Stats() + "vIn " + pipe.VideoIn + " aIn " + pipe.AudioIn + " drop " + pipe.Dropped + " vLag " + pipe.VideoLagSeen.ToString("0.000") + " aLag " + pipe.AudioLagSeen.ToString("0.000")); }
+                    if (tick.ElapsedMilliseconds >= 5000 && Trace != null) { tick.Restart(); Trace("STATS " + snd.Stats() + "vIn " + pipe.VideoIn + " aIn " + pipe.AudioIn + " drop " + pipe.Dropped + " vLag " + pipe.VideoLagSeen.ToString("0.000") + " aLag " + pipe.AudioLagSeen.ToString("0.000") + (audio != null ? " | capture " + AudioScope + ": " + audio.NonSilentFrames + " non-silent frames of " + audio.Frames + ", peak " + audio.Peak.ToString("0.0000", CultureInfo.InvariantCulture) : "")); }
                 }
                 return true;
             }
@@ -7886,6 +8264,14 @@ namespace BatteryFloat
 
         public void Pause() { if (!HasMediaControls) return; Optimistic("PAUSED", null); MediaCmd("PAUSE", ""); }
         public void Play() { if (!HasMediaControls) return; Optimistic("PLAYING", null); MediaCmd("PLAY", ""); }
+        // the PC's volume keys / slider while the PC is muted for this cast: the laptop's volume is put back and the change goes to the TV instead
+        void ForeignVolume(float delta)
+        {
+            if (!HasVolume || VolLevel < 0) return;
+            double v = VolLevel + delta * 2.5;
+            Log("PC volume key " + (delta > 0 ? "up" : "down") + " -> TV volume " + v.ToString("0.00", CultureInfo.InvariantCulture));
+            SetVolume(v);
+        }
         public void TogglePause() { if (Paused) Play(); else Pause(); }
 
         public void Seek(double sec)
