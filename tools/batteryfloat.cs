@@ -5223,8 +5223,8 @@ namespace BatteryFloat
             string K = kbps + "k", B = Math.Max(500, kbps / 3) + "k", G = gop.ToString();
             if (kind == "nvenc") a.AddRange(new[] { "-c:v", "h264_nvenc", "-preset", "p1", "-tune", "ll", "-profile:v", "main", "-bf", "0", "-rc", "cbr", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G });
             else if (kind == "amf") a.AddRange(new[] { "-c:v", "h264_amf", "-usage", "ultralowlatency", "-profile:v", "main", "-bf", "0", "-rc", "cbr", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G });
-            else if (kind == "qsv-hw" || kind == "qsv-sw") a.AddRange(new[] { "-c:v", "h264_qsv", "-preset", "veryfast", "-profile:v", "main", "-bf", "0", "-look_ahead", "0", "-async_depth", "1", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G });
-            else a.AddRange(new[] { "-c:v", "libx264", "-preset", "ultrafast", "-tune", Environment.GetEnvironmentVariable("BF_TUNE") ?? "zerolatency", "-profile:v", Environment.GetEnvironmentVariable("BF_PROFILE") ?? "main", "-bf", "0", "-sc_threshold", "0", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G, "-keyint_min", G, "-x264-params", Environment.GetEnvironmentVariable("BF_X264") ?? "repeat-headers=1" });
+            else if (kind == "qsv-hw" || kind == "qsv-sw") a.AddRange(new[] { "-c:v", "h264_qsv", "-preset", "veryfast", "-profile:v", "main", "-level", "40", "-bf", "0", "-look_ahead", "0", "-async_depth", "1", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G });
+            else a.AddRange(new[] { "-c:v", "libx264", "-preset", "ultrafast", "-tune", Environment.GetEnvironmentVariable("BF_TUNE") ?? "zerolatency", "-profile:v", Environment.GetEnvironmentVariable("BF_PROFILE") ?? "main", "-level", "4.0", "-bf", "0", "-sc_threshold", "0", "-b:v", K, "-maxrate", K, "-bufsize", B, "-g", G, "-keyint_min", G, "-x264-params", Environment.GetEnvironmentVariable("BF_X264") ?? "repeat-headers=1" });
             a.AddRange(new[] { "-bsf:v", "dump_extra=freq=keyframe,h264_metadata=aud=insert", "-flush_packets", "1", "-f", "h264", "pipe:1" });
             return a;
         }
@@ -5235,7 +5235,7 @@ namespace BatteryFloat
             var a = new List<string> { "-hide_banner", "-loglevel", "warning", "-fflags", "+nobuffer", "-flags", "+low_delay", "-probesize", "32", "-analyzeduration", "0" };
             if (testAudio != null) a.AddRange(new[] { "-re", "-f", "lavfi", "-i", testAudio });
             else a.AddRange(new[] { "-f", isFloat ? "f32le" : "s16le", "-ar", rate.ToString(), "-ac", channels.ToString(), "-i", "pipe:0" });
-            a.AddRange(new[] { "-af", "aresample=48000", "-ac", "2", "-c:a", "libopus", "-b:a", Environment.GetEnvironmentVariable("BF_ABR") ?? "128k", "-application", "lowdelay", "-frame_duration", Environment.GetEnvironmentVariable("BF_AFD") ?? "20", "-vbr", "off",
+            a.AddRange(new[] { "-af", "aresample=48000", "-ac", "2", "-c:a", "libopus", "-b:a", Environment.GetEnvironmentVariable("BF_ABR") ?? "128k", "-application", CastSession.ChromeLike >= 3 ? "audio" : "lowdelay", "-frame_duration", Environment.GetEnvironmentVariable("BF_AFD") ?? (CastSession.ChromeLike >= 3 ? "10" : "20"), "-vbr", CastSession.ChromeLike >= 3 ? "on" : "off",
                 "-flush_packets", "1", "-f", "rtp", "-rtpflags", "skip_rtcp", "-payload_type", "97", "rtp://127.0.0.1:" + port });
             return a;
         }
@@ -6566,7 +6566,10 @@ namespace BatteryFloat
         public const string NsWebrtc = "urn:x-cast:com.google.cast.webrtc";
         string launchApp = AppId;
         public int TargetDelayMs = 200;                   // the receiver plays every frame this long after it was captured: the delay, and the buffer that keeps it steady
-        public int MirrorKbps = EnvInt("BF_KBPS", 8000), MirrorFps = EnvInt("BF_FPS", 30), MirrorGop = EnvInt("BF_GOP", 30);
+        // how closely the mirroring offer imitates Chrome's own (captured from its log): 0 = our first version, 1 = + the app launch Chrome sends and GET_CAPABILITIES,
+        // 2 = + Chrome's offer fields (h264 profile string, frame rate, bit rate, target delay 200), 3 = + Chrome's audio (10 ms Opus VBR) and video level 4.0 / 5 Mbit
+        public static int ChromeLike = EnvInt("BF_CL", 3);
+        public int MirrorKbps = EnvInt("BF_KBPS", ChromeLike >= 3 ? 5000 : 8000), MirrorFps = EnvInt("BF_FPS", 30), MirrorGop = EnvInt("BF_GOP", 30);
         static int EnvInt(string n, int d) { int v; return int.TryParse(Environment.GetEnvironmentVariable(n), out v) && v > 0 ? v : d; }
         public string MirrorEncoder, MirrorKind = "";     // the tests pin an encoder kind; MirrorKind is the one used
         public CsPipeline Pipe;
@@ -6765,7 +6768,7 @@ namespace BatteryFloat
                 T("link up");
                 Check();
                 link.Send("receiver-0", CastLink.NsConn, "{\"type\":\"CONNECT\"}");
-                link.Send("receiver-0", CastLink.NsRecv, "{\"type\":\"LAUNCH\",\"appId\":\"" + launchApp + "\",\"requestId\":" + link.NextId() + "}");
+                link.Send("receiver-0", CastLink.NsRecv, "{\"type\":\"LAUNCH\",\"appId\":\"" + launchApp + "\"," + (ChromeLike >= 1 ? "\"language\":\"en-US\",\"supportedAppTypes\":[\"WEB\"]," : "") + "\"requestId\":" + link.NextId() + "}");
                 // while the TV starts its app (about a second) the capture starts too: ffmpeg needs half a second of its own
                 int W, H;
                 List<string> vargs = CastFfmpeg.BuildMirrorVideo(Target, kind, TestVideo, MirrorFps, MirrorKbps, MirrorGop, out W, out H);
@@ -6802,6 +6805,7 @@ namespace BatteryFloat
                 var aw = Stopwatch.StartNew();
                 while (!answered.WaitOne(100)) { Check(); if (failText != null) throw new CastFallback(failText); if (aw.ElapsedMilliseconds > 8000) throw new CastFallback("The TV did not answer the mirroring offer."); }
                 T("answered");
+                if (ChromeLike >= 1) try { link.Send(transportId, NsWebrtc, "{\"seqNum\":2,\"type\":\"GET_CAPABILITIES\"}"); } catch { }
                 Dictionary<string, object> ad = J(answerJson);
                 if (S(ad, "result") != "ok") throw new CastFallback("The TV refused the mirroring offer: " + answerJson);
                 var ans = ad["answer"] as Dictionary<string, object>;
@@ -6885,7 +6889,7 @@ namespace BatteryFloat
                     + "\"timeBase\":\"1/48000\",\"channels\":2,\"bitRate\":128000,\"codecParameter\":\"\"},");
             if (!AudioOnly) sb.Append("{\"index\":" + v.Index + ",\"type\":\"video_source\",\"codecName\":\"h264\",\"rtpProfile\":\"cast\",\"rtpPayloadType\":" + v.PayloadType + ",\"ssrc\":" + v.Ssrc
                 + ",\"targetDelay\":" + TargetDelayMs + ",\"aesKey\":\"" + CsCrypto.Hex(v.Key) + "\",\"aesIvMask\":\"" + CsCrypto.Hex(v.Mask) + "\",\"receiverRtcpEventLog\":true," + Ext()
-                + "\"timeBase\":\"1/90000\",\"channels\":1,\"codecParameter\":\"\",\"maxFrameRate\":\"" + MirrorFps + "/1\",\"maxBitRate\":" + (MirrorKbps * 1000)
+                + "\"timeBase\":\"1/90000\",\"channels\":1,\"codecParameter\":\"" + (ChromeLike >= 2 ? "avc1.4d0028" : "") + "\",\"maxFrameRate\":\"" + MirrorFps + (ChromeLike >= 2 ? "" : "/1") + "\",\"maxBitRate\":" + (ChromeLike >= 2 ? Math.Min(MirrorKbps, 5000) * 1000 : MirrorKbps * 1000)
                 + ",\"protection\":\"\",\"profile\":\"\",\"level\":\"\",\"errorRecoveryMode\":\"\",\"resolutions\":[{\"width\":" + w + ",\"height\":" + h + "}]}");
             if (AudioOnly && sb[sb.Length - 1] == ',') sb.Length--;
             sb.Append("]}}");
@@ -7391,6 +7395,8 @@ namespace BatteryFloat
             var args = new List<string> { "--user-data-dir=" + profile, "--remote-debugging-port=" + port, "--no-first-run", "--no-default-browser-check", "--lang=en-US",
                 "--start-minimized", "--window-size=320,200", "--disable-session-crashed-bubble", "--hide-crash-restore-bubble",
                 "--auto-select-desktop-capture-source=" + source, "about:blank" };
+            string xtra = Environment.GetEnvironmentVariable("BF_CHROME_EXTRA");   // debugging: more Chrome switches, separated by |
+            if (!string.IsNullOrEmpty(xtra)) args.InsertRange(args.Count - 1, xtra.Split('|'));
             var psi = new ProcessStartInfo(exe, string.Join(" ", args.Select(a => CastFfmpeg.Quote(a)).ToArray()));
             psi.UseShellExecute = false;
             Proc = Process.Start(psi);
@@ -7561,6 +7567,7 @@ namespace BatteryFloat
                 int secs = Math.Max(3, Math.Min(60, int.Parse(args[3])));
                 bool mirror = args[4] == "mirror" || args[4] == "mirror-loop" || args[4] == "mirror-audio" || args[4] == "mirror-audio0", mscreen = args[4] == "mirror-screen" || args[4] == "mirror-screen-sine";
                 if (mirror || mscreen) CastSession.Engine = "mirror";
+                if (args[4] == "clock") CastSession.Engine = "chrome";
                 bool live = args[4] == "live" || mirror, clock = args[4] == "clock";
                 string file = live ? null : (args.Length > 5 ? args[5] : null);
                 if (clock) file = null;
@@ -7595,7 +7602,7 @@ namespace BatteryFloat
                 if (args[4] == "mirror-audio") { s.AudioOnly = true; s.AudioApp = true; }
                 if (args[4] == "mirror-audio0") s.AudioOnly = true;
                 if (args[4] == "mirror-screen-sine") s.MirrorTestAudio = "sine=frequency=440:sample_rate=48000";
-                if (mirror) { s.MirrorKindForced = true; if (!s.ForceLoopback) s.MirrorTestAudio = "sine=frequency=440:sample_rate=48000"; if (args.Length > 5) s.TargetDelayMs = int.Parse(args[5]); }
+                if (mirror) { s.MirrorKindForced = true; if (!s.ForceLoopback) s.MirrorTestAudio = "sine=frequency=" + (Environment.GetEnvironmentVariable("BF_TONE") ?? "440") + ":sample_rate=48000"; if (args.Length > 5) s.TargetDelayMs = int.Parse(args[5]); }
                 if (mscreen && args.Length > 5) s.TargetDelayMs = int.Parse(args[5]);
                 s.OnState = delegate (CastSession x, string st, string m) { L("STATE " + st + "  " + m); };
                 s.Trace = delegate (string j)
