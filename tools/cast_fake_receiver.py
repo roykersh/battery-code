@@ -204,6 +204,20 @@ class Conn:
         if ns.endswith("media") and typ == "LOAD":
             media = p.get("media", {})
             buffered = media.get("streamType") == "BUFFERED"
+            if self.args.stale_cancel:
+                # a TV that cannot decode the file: it goes IDLE without a word, and tells (LOAD_CANCELLED) about each LOAD only when the next one replaces it
+                prev = getattr(self, "pending_load", None)
+                if prev is not None:
+                    say("LOAD", "CANCELLED-BY-NEXT", "id=" + str(prev))
+                    self.send(dst, src, ns, {"type": "LOAD_CANCELLED", "requestId": prev, "itemId": 1})
+                    self.pending_load = None
+                if buffered:
+                    say("LOAD", media.get("contentId"), media.get("streamType"), media.get("contentType"), "STALE-IDLE")
+                    self.pending_load = rid
+                    self.send(dst, src, ns, {"type": "MEDIA_STATUS", "requestId": rid, "status": [{"mediaSessionId": 1, "playbackRate": 1, "playerState": "IDLE", "currentTime": 0, "media": media}]})
+                    threading.Thread(target=self.fetch_file, args=(media.get("contentId"),), daemon=True).start()
+                    return
+                self.pending_load = rid
             if buffered and self.args.reject_buffered:
                 say("LOAD", media.get("contentId"), media.get("streamType"), media.get("contentType"), "REJECTED")
                 self.send(dst, src, ns, {"type": "LOAD_FAILED", "requestId": rid, "detailedErrorCode": 104})
@@ -489,6 +503,7 @@ def main():
     ap.add_argument("--close-after", type=float, default=0)
     ap.add_argument("--ffprobe", default="ffprobe")
     ap.add_argument("--max-conns", type=int, default=1)
+    ap.add_argument("--stale-cancel", action="store_true", help="a BUFFERED LOAD goes IDLE silently; every LOAD is answered with LOAD_CANCELLED only when the next LOAD arrives (the real TV's way of refusing HEVC)")
     ap.add_argument("--reject-buffered", action="store_true", help="answer a BUFFERED LOAD (a file) with LOAD_FAILED")
     ap.add_argument("--finish-after", type=float, default=0, help="seconds after a BUFFERED LOAD to report IDLE/FINISHED")
     ap.add_argument("--duration", type=float, default=120.0, help="the duration the fake TV reports for a LOADed file (seconds)")

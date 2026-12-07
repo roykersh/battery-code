@@ -111,20 +111,20 @@ cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
     (same stream and OFFER; a gap of about half a second, then a key frame). A minimized window keeps its last picture; a closed window ends
     the cast ("The captured window closed."). The log has `FOLLOW window ... -> ...` lines. Tests: `window geometry` (10 window cases incl.
     1280x720, 900x700, 600x900, maximized on a 125% display, off-screen, second monitor, run through the real ffmpeg filter chain) and `follow`.
-  - *Picture quality (1080p60).* A screen / window cast is **1920x1080 at 60 fps, H.264 Main level 4.2, 14 Mbit/s** by default
+  - *Picture quality (1080p60).* A screen / window cast is **1920x1080 at 60 fps, H.264 Main level 4.2, 8 Mbit/s** by default
     (`cast_quality=quality`; the TV's own answer says its display is 1920x1080 at 60 Hz). `cast_quality=balanced` is 30 fps / 8 Mbit/s,
     `safe` 30 fps / 5 Mbit/s level 4.0 (what it was before); `cast_fps` (15..60) and `cast_kbps` (1000..40000) override the preset's numbers,
     `cast_encoder` (auto, x264, qsv-hw, qsv-sw, nvenc, amf) pins the encoder. All read at every cast start. **It is not the source's pixels:**
     a screen is captured at its own resolution (2880x1800 here), scaled to fit 1920x1080 (bars where the shape differs) and encoded lossy;
-    at 14 Mbit/s that is clean for video and games, text is slightly softer than on the laptop. A file the TV plays itself (*direct*) is the
+    at 8 Mbit/s that is clean for video and games, text is slightly softer than on the laptop. A file the TV plays itself (*direct*) is the
     source untouched; *remux* copies the picture untouched (any size / frame rate); only *convert* re-encodes (see below).
     - *Encoder.* `CastMirrorEnc.Pick` probes the real screen for 3.5 s per candidate (nvenc, Quick Sync on the GPU, amf, Quick Sync through RAM)
       and takes the first that delivers the frame rate, else x264; the answer and what each candidate did are in `cast-encoder.txt` (14 days).
       The old probe had cached x264 on this laptop; the new one picks **Quick Sync (qsv-hw)**: measured here (Intel Arc 140T, Core Ultra 9 285H,
-      real screen, 6 s at 1080p60 14 Mbit/s): qsv-hw 362 frames, CPU 3.2 s = 54 % of one core; x264 ultrafast 362 frames, CPU 9.6 s = 160 %
+      real screen, 6 s at 1080p60 14 Mbit/s, measured before the default became 8): qsv-hw 362 frames, CPU 3.2 s = 54 % of one core; x264 ultrafast 362 frames, CPU 9.6 s = 160 %
       of one core (about 10 % of the whole CPU). Both keep 60 fps; `tools\enc_bench.py` repeats it (frame gaps p99 about 45 ms for both).
     - *Falls back by itself.* A TV that refuses the offer, a hardware encoder that fails, or a capture that does not start -> the same cast one
-      step lower (hardware -> x264; 60 fps/14 -> 30 fps/8 -> 30 fps/5 Mbit/s level 4.0), the notice says what was dropped. While casting, every
+      step lower (hardware -> x264; 60 fps/8 -> 30 fps/8 -> 30 fps/5 Mbit/s level 4.0), the notice says what was dropped. While casting, every
       3 s the frames really coming out of the encoder and the share of packets the TV asked for again are looked at: below 80 % of 60 fps or
       over 12 % re-sent, twice in a row -> 30 fps, 8 Mbit/s (the video restarts, the stream goes on, the notice says why).
     - *At 60 fps:* RTP time stamps are on the 90 kHz clock from the capture time (the lag subtracted from a frame's arrival is now
@@ -136,7 +136,13 @@ cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
       frame rate (no `-r`), x264 veryfast crf 18, up to 20 Mbit/s, High level 4.2; an HDR (PQ / HLG) picture is tone-mapped to SDR (zscale +
       hable). `cast_hevc=try` offers an 8-bit HEVC file to the TV as it is (a refusal falls back to converting; 10-bit is always converted).
       The TV's mirroring app lists aac, opus, h264, hevc, vp8 as media it can take (CAPABILITIES_RESPONSE, `remoting` 2); whether its media
-      player (CC1AD845) plays HEVC is not known until a real try (`tools\tv_quality.cmd hevc`).
+      player (CC1AD845) does not play HEVC files: tried on Roy's TV (STI6110), it goes IDLE on the LOAD and cancels it, so `cast_hevc` stays off
+      (HEVC files are converted to H.264). That refusal exposed a bug, now fixed: the TV reports each cancelled LOAD only when the next LOAD
+      replaces it, and the late `LOAD_CANCELLED` of the file was taken for a failure of the converted stream (the cast died after 14 s). Answers
+      are now matched to the LOAD they are about (`loadReq`), and an IDLE with no play for 3 s counts as a refusal at once instead of after 23 s.
+      Test: `files: a TV that goes IDLE on the file and cancels each LOAD late` (fake receiver `--stale-cancel`).
+    - *Real-TV result (Roy, 1080p60 test pattern):* 8 Mbit/s fluent and good, 14 and 20 Mbit/s no better (14 maybe slightly worse), so **8 Mbit/s
+      is the default** (`quality` = 60 fps / 8 Mbit/s); higher rates only through `cast_kbps`.
     - *Real-TV check:* `tools\tv_quality.cmd` (Roy's OK first, ~1.5 min): three 20 s runs of a 1080p60 test picture at 8 / 14 / 20 Mbit/s through
       the same path; the log's `RESULT` line says how many frames the TV really played per second (its own event log), re-sent packets, acks.
   - *TV delay:* `cast_delay_ms` in `settings.ini` (default 200, 50..1000) is the target delay of both streams (`targetDelay` in the OFFER), read

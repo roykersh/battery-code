@@ -846,7 +846,7 @@ namespace BatteryFloat
         public bool Autostart = true, HideFullscreen = true;
         public bool Cast = true;   // cast=off in settings.ini hides the Cast button
         public int CastAudioOffsetMs = 0;   // cast_audio_offset_ms: added to the sound's time stamps in a screen / window cast (negative = sound earlier against the picture)
-        public string CastQuality = "quality";   // cast_quality: quality (1080p60, 14 Mbit/s) | balanced (30 fps, 8 Mbit/s) | safe (30 fps, 5 Mbit/s)
+        public string CastQuality = "quality";   // cast_quality: quality (1080p60, 8 Mbit/s) | balanced (30 fps, 8 Mbit/s) | safe (30 fps, 5 Mbit/s)
         public int CastFps, CastKbps;       // cast_fps / cast_kbps: override the preset's frame rate (15..60) / bit rate (1000..40000); 0 = the preset's
         public bool CastHevc;               // cast_hevc=try: an 8-bit HEVC file is offered to the TV as it is (a refusal falls back to converting)
         public string CastEncoder = "auto"; // cast_encoder: auto | x264 | qsv-hw | qsv-sw | nvenc | amf
@@ -7689,7 +7689,7 @@ namespace BatteryFloat
         // 2 = + Chrome's offer fields (h264 profile string, frame rate, bit rate, target delay 200), 3 = + Chrome's audio (10 ms Opus VBR) and video level 4.0 / 5 Mbit
         public static int ChromeLike = EnvInt("BF_CL", 3);
         // Picture quality of a screen / window cast (the mirroring engine). The TV's own answer says its display is 1920x1080 at 60 Hz.
-        //   quality  = 1080p60, 14 Mbit/s, H.264 Main level 4.2     balanced = 1080p30, 8 Mbit/s     safe = 1080p30, 5 Mbit/s, level 4.0 (what it was before)
+        //   quality  = 1080p60, 8 Mbit/s, H.264 Main level 4.2     balanced = 1080p30, 8 Mbit/s     safe = 1080p30, 5 Mbit/s, level 4.0 (what it was before)
         // cast_fps / cast_kbps override the preset's numbers; a cast that the TV refuses, or that this PC / the Wi-Fi cannot keep up, steps down one tier by itself.
         public static string QualityPreset = "quality";
         public static int FpsOverride, KbpsOverride;
@@ -7699,7 +7699,7 @@ namespace BatteryFloat
         {
             if (preset == "safe") { fps = 30; kbps = 5000; }
             else if (preset == "balanced") { fps = 30; kbps = 8000; }
-            else { fps = 60; kbps = 14000; }
+            else { fps = 60; kbps = 8000; }
         }
         public static void ApplyQuality(Settings c) { QualityPreset = c.CastQuality; FpsOverride = c.CastFps; KbpsOverride = c.CastKbps; EncoderPref = c.CastEncoder; CastFile.TryHevc = c.CastHevc || Environment.GetEnvironmentVariable("BF_HEVC") == "1"; }
         public string Tier = QualityPreset;                // the tier this cast runs at now (it can step down)
@@ -7903,7 +7903,7 @@ namespace BatteryFloat
         // ---- Cast Streaming: the protocol Chrome's mirroring speaks, sent by this widget itself (no Chrome). false = this TV / PC
         // cannot do it, the caller carries on with the next engine
         // The TV refused the offer / the capture would not run at this quality: the same cast again one step lower (a hardware encoder that does
-        // not work -> x264; 1080p60 14 Mbit/s -> 1080p30 8 Mbit/s -> 1080p30 5 Mbit/s), because a cast that starts at lower quality beats none.
+        // not work -> x264; 1080p60 8 Mbit/s -> 1080p30 8 Mbit/s -> 1080p30 5 Mbit/s), because a cast that starts at lower quality beats none.
         // Only for those failures: a TV without the mirroring app or one that is off gets the usual next engine at once.
         bool TierDown()
         {
@@ -8203,12 +8203,12 @@ namespace BatteryFloat
                 mediaOk.Reset(); failText = null; loadSent = true;
                 // a TV whose player has only just started sometimes ignores the first LOAD without a word (seen on a cold start): ask again once
                 bool ok = false;
-                for (int attempt = 0; attempt < 2 && !ok && failText == null; attempt++)
+                for (int attempt = 0; attempt < 2 && !ok && failText == null && !idleRefused; attempt++)
                 {
                     string lj = LoadJson(false, Http.FileType);
                     if (Trace != null) Trace("SENT " + lj);
                     link.Send(transportId, CastLink.NsMedia, lj);
-                    ok = WaitFor(mediaOk, attempt == 0 ? 8000 : 15000);
+                    ok = WaitLoad(attempt == 0 ? 8000 : 15000);
                 }
                 if (ok)
                 {
@@ -8343,6 +8343,21 @@ namespace BatteryFloat
         }
 
         // waits for the event; false on timeout; throws Cancelled on a stop, and a failure reported meanwhile ends the wait
+        // the answer to a file LOAD: PLAYING / BUFFERING, a refusal, or (the TV that cannot decode the file) IDLE and nothing more for 3 s
+        bool WaitLoad(int ms)
+        {
+            var sw = Stopwatch.StartNew();
+            while (sw.ElapsedMilliseconds < ms)
+            {
+                if (mediaOk.WaitOne(100)) return failText == null;
+                Check();
+                if (failText != null) return false;
+                long ia = idleAt;
+                if (ia != 0 && !mediaPlayed && clockMs.ElapsedMilliseconds - ia > 3000) { idleRefused = true; Log("FILE the TV went IDLE on the LOAD and never played: taken as a refusal"); return false; }
+            }
+            return false;
+        }
+
         bool WaitFor(ManualResetEvent ev, int ms)
         {
             var sw = Stopwatch.StartNew();
@@ -8363,9 +8378,12 @@ namespace BatteryFloat
 
         string LoadJson() { return LoadJson(true, "video/mp4"); }
 
+        long idleAt; bool idleRefused;                     // when the TV answered a LOAD with IDLE (and has not played since): a file it cannot decode, said without a word
+        int loadReq;                                       // the requestId of the LOAD in force: an answer about an older one is not about this one
         string LoadJson(bool live, string contentType)
         {
-            return "{\"type\":\"LOAD\",\"requestId\":" + link.NextId() + ",\"sessionId\":\"" + Esc(sessionId) + "\",\"autoplay\":true,\"currentTime\":0,"
+            loadReq = link.NextId(); idleAt = 0;
+            return "{\"type\":\"LOAD\",\"requestId\":" + loadReq + ",\"sessionId\":\"" + Esc(sessionId) + "\",\"autoplay\":true,\"currentTime\":0,"
                 + "\"media\":{\"contentId\":\"" + Esc(Url) + "\",\"streamType\":\"" + (live ? "LIVE" : "BUFFERED") + "\",\"contentType\":\"" + contentType + "\","
                 + "\"metadata\":{\"metadataType\":0,\"title\":\"" + Esc("Battery Code: " + Target.Label) + "\"}}}";
         }
@@ -8515,7 +8533,10 @@ namespace BatteryFloat
             {
                 Action<string> tr = Trace;
                 if (tr != null && !(pollStarted && type == "MEDIA_STATUS" && !StateChanges(d))) try { tr(m.Json.Length > 600 ? m.Json.Substring(0, 600) : m.Json); } catch { }
-                if (type == "LOAD_FAILED" || type == "INVALID_REQUEST" || type == "LOAD_CANCELLED")
+                int rq; bool stale = int.TryParse(S(d, "requestId"), out rq) && rq != 0 && loadReq != 0 && rq != loadReq;
+                if ((type == "LOAD_FAILED" || type == "INVALID_REQUEST" || type == "LOAD_CANCELLED") && stale)
+                    Log("MEDIA " + type + " for request " + rq + " ignored: the LOAD in force is " + loadReq + " (a TV cancels a LOAD when the next one replaces it)");
+                else if (type == "LOAD_FAILED" || type == "INVALID_REQUEST" || type == "LOAD_CANCELLED")
                 {
                     if (State == "casting") End("The TV stopped the stream.");
                     else { failText = "The TV couldn't play the stream (" + type.ToLowerInvariant().Replace('_', ' ') + ")." + FirewallHint(); mediaOk.Set(); }
@@ -8529,7 +8550,8 @@ namespace BatteryFloat
                             var sd = o as Dictionary<string, object>;
                             string ps = S(sd, "playerState"), why = S(sd, "idleReason");
                             UpdateMedia(sd);
-                            if (ps == "PLAYING" || ps == "BUFFERING") { mediaPlayed = true; mediaOk.Set(); }
+                            if (ps == "IDLE" && idleAt == 0 && State != "casting" && sd != null && sd.ContainsKey("media")) idleAt = clockMs.ElapsedMilliseconds;
+                            if (ps == "PLAYING" || ps == "BUFFERING") { idleAt = 0; mediaPlayed = true; mediaOk.Set(); }
                             else if (ps == "IDLE" && restarting) { }   // the old stream going away while the new one loads
                             else if (ps == "IDLE" && why == "ERROR") { if (State == "casting") End("The TV couldn't keep playing the stream."); else { failText = "The TV couldn't play the stream." + FirewallHint(); mediaOk.Set(); } }
                             else if (ps == "IDLE" && mediaPlayed && (why == "CANCELLED" || why == "INTERRUPTED" || why == "FINISHED")) End("The cast ended on the TV.");
