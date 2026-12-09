@@ -857,10 +857,13 @@ namespace BatteryFloat
         public bool RestorePending;
         public string LidScheme = "";
         public int LidAc = -1, LidDc = -1;
+        public List<string> KaSaved = new List<string>();   // ka_saved=SUBGROUP,SETTING,ac,dc : the display / sleep timeouts saved the same way
+        public bool KeepAwakeScreen = true;                 // keep_awake_screen=off: let the display turn off (Modern Standby laptops may then sleep anyway)
         public string AccountOrder = "Max,Business,Ultra";   // labels of the Claude account slots, in auto-switch order
         public List<string> Shelf = new List<string>();
 
-        public static string Dir { get { return Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BatteryFloat"); } }
+        public static string DirOverride;   // the tests
+        public static string Dir { get { return DirOverride ?? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "BatteryFloat"); } }
         static string FilePath { get { return Path.Combine(Dir, "settings.ini"); } }
 
         public static Settings Load()
@@ -894,6 +897,8 @@ namespace BatteryFloat
                     else if (k == "cast_engine") s.CastEngine = v == "stream" || v == "ffmpeg" ? "stream" : v == "chrome" ? "chrome" : v == "mirror" ? "mirror" : "auto";
                     else if (k == "restore_pending") s.RestorePending = v == "1";
                     else if (k == "lid_scheme") s.LidScheme = v;
+                    else if (k == "ka_saved" && v.Split(',').Length >= 4) s.KaSaved.Add(v);
+                    else if (k == "keep_awake_screen") s.KeepAwakeScreen = !(v == "off" || v == "0" || v == "false" || v == "no");
                     else if (k == "lid_ac" && int.TryParse(v, out n)) s.LidAc = n;
                     else if (k == "lid_dc" && int.TryParse(v, out n)) s.LidDc = n;
                     else if (k == "account_order" && v.Length > 0) s.AccountOrder = v;
@@ -917,6 +922,8 @@ namespace BatteryFloat
                 sb.Append("lid_scheme=").Append(LidScheme).Append("\r\n");
                 sb.Append("lid_ac=").Append(LidAc).Append("\r\n");
                 sb.Append("lid_dc=").Append(LidDc).Append("\r\n");
+                foreach (string ks in KaSaved) sb.Append("ka_saved=").Append(ks).Append("\r\n");
+                if (!KeepAwakeScreen) sb.Append("keep_awake_screen=off\r\n");
                 sb.Append("account_order=").Append(AccountOrder).Append("\r\n");
                 // the cast keys are written only when they differ from the default, so a hand-edited value survives the widget saving the file
                 if (CastEngine != "auto") sb.Append("cast_engine=").Append(CastEngine).Append("\r\n");
@@ -1001,34 +1008,96 @@ namespace BatteryFloat
     // saved values back. LIDACTION is a hidden setting, so it is read with powercfg /qh.
     static class KeepAwake
     {
-        const uint ES_CONTINUOUS = 0x80000000, ES_SYSTEM_REQUIRED = 0x1;
+        const uint ES_CONTINUOUS = 0x80000000, ES_SYSTEM_REQUIRED = 0x1, ES_DISPLAY_REQUIRED = 0x2;
         const string Lid = " SUB_BUTTONS LIDACTION";
         public static string Last = "";   // last result, for live-status
 
-        public static bool Query(out string scheme, out int ac, out int dc)
+        // What it changes in the active power plan, besides the lid action. This laptop (Core Ultra, Modern Standby) went to standby with
+        // "Reason: Idle Timeout" while keep awake was on: SetThreadExecutionState(SYSTEM_REQUIRED) alone does not stop Modern Standby, which
+        // starts when the DISPLAY goes off. So with the screen kept on (the default) the display timeouts go to "never" too, the screen is
+        // requested (ES_DISPLAY_REQUIRED + PowerRequestDisplayRequired) and the sleep timeouts go to "never". All saved before and put back.
+        static readonly string[][] Extra = {
+            new[] { "SUB_VIDEO", "VIDEOIDLE" },        // turn off the display after
+            new[] { "SUB_VIDEO", "VIDEOCONLOCK" },     // console lock display off timeout
+            new[] { "SUB_SLEEP", "STANDBYIDLE" },      // sleep after
+            new[] { "SUB_SLEEP", "HIBERNATEIDLE" },    // hibernate after
+        };
+        static bool ScreenSetting(string name) { return name == "VIDEOIDLE" || name == "VIDEOCONLOCK"; }
+
+        // tests replace powercfg with a made-up power plan
+        public static Func<string, string> FakePowercfg;
+        static int Pc(string args, out string o, out string e)
+        {
+            if (FakePowercfg != null) { o = FakePowercfg(args); e = ""; return o != null && o.StartsWith("ERR") ? 1 : 0; }
+            return Proc.Run("powercfg.exe", args, 15000, out o, out e);
+        }
+
+        static bool QueryOne(string sub, string name, out string scheme, out int ac, out int dc)
         {
             scheme = ""; ac = dc = -1;
             string o, e;
-            Proc.Run("powercfg.exe", "/qh SCHEME_CURRENT" + Lid, 15000, out o, out e);
+            Pc("/qh SCHEME_CURRENT " + sub + " " + name, out o, out e);
             Match g = Regex.Match(o, @"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}");
             // the last two 0x........ values are the current AC and DC index (works in any display language)
             MatchCollection v = Regex.Matches(o, @"0x([0-9a-fA-F]{8})");
             if (!g.Success || v.Count < 2) return false;
             scheme = g.Value;
-            ac = Convert.ToInt32(v[v.Count - 2].Groups[1].Value, 16);
-            dc = Convert.ToInt32(v[v.Count - 1].Groups[1].Value, 16);
+            ac = unchecked((int)Convert.ToUInt32(v[v.Count - 2].Groups[1].Value, 16));
+            dc = unchecked((int)Convert.ToUInt32(v[v.Count - 1].Groups[1].Value, 16));
             return true;
         }
 
-        static bool Set(string scheme, int ac, int dc, out string err)
+        public static bool Query(out string scheme, out int ac, out int dc) { return QueryOne("SUB_BUTTONS", "LIDACTION", out scheme, out ac, out dc); }
+
+        static bool SetOne(string scheme, string sub, string name, int ac, int dc, out string err)
         {
             string o, e;
             err = null;
-            if (Proc.Run("powercfg.exe", "/setacvalueindex " + scheme + Lid + " " + ac, 15000, out o, out e) != 0) err = "setacvalueindex: " + (e + o).Trim();
-            if (Proc.Run("powercfg.exe", "/setdcvalueindex " + scheme + Lid + " " + dc, 15000, out o, out e) != 0) err = "setdcvalueindex: " + (e + o).Trim();
-            Proc.Run("powercfg.exe", "/setactive SCHEME_CURRENT", 15000, out o, out e);
+            if (Pc("/setacvalueindex " + scheme + " " + sub + " " + name + " " + unchecked((uint)ac), out o, out e) != 0) err = name + " ac: " + (e + o).Trim();
+            if (Pc("/setdcvalueindex " + scheme + " " + sub + " " + name + " " + unchecked((uint)dc), out o, out e) != 0) err = name + " dc: " + (e + o).Trim();
             return err == null;
         }
+
+        static void Activate() { string o, e; Pc("/setactive SCHEME_CURRENT", out o, out e); }
+
+        // one request object for the life of ON: system + execution (+ display) required (PowerCreateRequest, Windows 8 and later)
+        [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr PowerCreateRequest(IntPtr context);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool PowerSetRequest(IntPtr req, int type);
+        [DllImport("kernel32.dll", SetLastError = true)] static extern bool PowerClearRequest(IntPtr req, int type);
+        [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
+        static IntPtr request; static bool requestDisplay;
+
+        static string StartRequest(bool display)
+        {
+            StopRequest();
+            IntPtr ctx = IntPtr.Zero, str = IntPtr.Zero;
+            try
+            {
+                ctx = Marshal.AllocHGlobal(32);
+                for (int i = 0; i < 32; i++) Marshal.WriteByte(ctx, i, 0);
+                str = Marshal.StringToHGlobalUni("Battery Float: Keep awake is on");
+                Marshal.WriteInt32(ctx, 0, 0);            // POWER_REQUEST_CONTEXT_VERSION
+                Marshal.WriteInt32(ctx, 4, 1);            // POWER_REQUEST_CONTEXT_SIMPLE_STRING
+                Marshal.WriteIntPtr(ctx, 8, str);
+                IntPtr h = PowerCreateRequest(ctx);
+                if (h == IntPtr.Zero || h == (IntPtr)(-1)) return "PowerCreateRequest failed (" + Marshal.GetLastWin32Error() + ")";
+                request = h; requestDisplay = display;
+                bool ok = PowerSetRequest(h, 1) & PowerSetRequest(h, 3);     // PowerRequestSystemRequired, PowerRequestExecutionRequired
+                if (display) ok &= PowerSetRequest(h, 0);                    // PowerRequestDisplayRequired
+                return ok ? null : "PowerSetRequest failed (" + Marshal.GetLastWin32Error() + ")";
+            }
+            catch (Exception ex) { return ex.Message; }
+            finally { if (ctx != IntPtr.Zero) Marshal.FreeHGlobal(ctx); if (str != IntPtr.Zero) Marshal.FreeHGlobal(str); }
+        }
+
+        static void StopRequest()
+        {
+            IntPtr h = request; request = IntPtr.Zero;
+            if (h == IntPtr.Zero) return;
+            try { PowerClearRequest(h, 0); PowerClearRequest(h, 1); PowerClearRequest(h, 3); CloseHandle(h); } catch { }
+        }
+
+        public static bool RequestHeld { get { return request != IntPtr.Zero; } }
 
         // call on the UI thread: the execution state belongs to the calling thread
         public static bool On(Settings cfg)
@@ -1038,29 +1107,171 @@ namespace BatteryFloat
                 string scheme; int ac, dc;
                 if (!Query(out scheme, out ac, out dc)) { Last = "could not read the lid action"; return false; }
                 cfg.LidScheme = scheme; cfg.LidAc = ac; cfg.LidDc = dc;
+                cfg.KaSaved.Clear();
+                foreach (string[] x in Extra)
+                {
+                    string sc; int a, d;
+                    if (QueryOne(x[0], x[1], out sc, out a, out d)) cfg.KaSaved.Add(x[0] + "," + x[1] + "," + a + "," + d);
+                }
                 cfg.RestorePending = true;
                 cfg.Save();   // saved before anything changes, so a crash can always restore
             }
             string err;
-            if (!Set("SCHEME_CURRENT", 0, 0, out err)) { Last = "ON failed: " + err; Restore(cfg); return false; }
-            Native.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED);
-            Last = string.Format("ON (saved lid AC {0} DC {1}, now 0 / 0)", cfg.LidAc, cfg.LidDc);
+            if (!SetOne("SCHEME_CURRENT", "SUB_BUTTONS", "LIDACTION", 0, 0, out err)) { Last = "ON failed: " + err; Restore(cfg); return false; }
+            var notes = new List<string>();
+            foreach (string s in cfg.KaSaved)
+            {
+                string[] f = s.Split(',');
+                if (f.Length < 4) continue;
+                if (!cfg.KeepAwakeScreen && ScreenSetting(f[1])) continue;   // the screen may turn off: its timeouts stay as they are
+                string e2;
+                if (!SetOne("SCHEME_CURRENT", f[0], f[1], 0, 0, out e2)) notes.Add(e2);
+            }
+            Activate();
+            uint es = ES_CONTINUOUS | ES_SYSTEM_REQUIRED | (cfg.KeepAwakeScreen ? ES_DISPLAY_REQUIRED : 0);
+            Native.SetThreadExecutionState(es);
+            string rq = StartRequest(cfg.KeepAwakeScreen);
+            if (rq != null) notes.Add(rq);
+            OnSince = DateTime.Now;
+            PowerWatch.Start(cfg.KeepAwakeScreen);
+            Last = string.Format("ON (saved lid AC {0} DC {1}, now 0 / 0; screen {2}; {3} plan timeouts set to never; request {4})", cfg.LidAc, cfg.LidDc,
+                cfg.KeepAwakeScreen ? "stays on" : "may turn off", cfg.KaSaved.Count - (cfg.KeepAwakeScreen ? 0 : cfg.KaSaved.Count(x => ScreenSetting(x.Split(',')[1]))), RequestHeld ? "held" : "NOT held")
+                + (notes.Count > 0 ? "; problems: " + string.Join(" / ", notes.ToArray()) : "");
             return true;
         }
+
+        public static DateTime OnSince = DateTime.MinValue;
 
         public static void Restore(Settings cfg)
         {
             Native.SetThreadExecutionState(ES_CONTINUOUS);
+            StopRequest();
+            PowerWatch.Stop();
+            OnSince = DateTime.MinValue;
             if (!cfg.RestorePending) return;
             string err = null;
+            string scheme = string.IsNullOrEmpty(cfg.LidScheme) ? "SCHEME_CURRENT" : cfg.LidScheme;
             if (cfg.LidAc >= 0 && cfg.LidDc >= 0)
+                if (!SetOne(scheme, "SUB_BUTTONS", "LIDACTION", cfg.LidAc, cfg.LidDc, out err)) { Last = "restore failed: " + err; return; }
+            foreach (string s in cfg.KaSaved)
             {
-                string scheme = string.IsNullOrEmpty(cfg.LidScheme) ? "SCHEME_CURRENT" : cfg.LidScheme;
-                if (!Set(scheme, cfg.LidAc, cfg.LidDc, out err)) { Last = "restore failed: " + err; return; }
+                string[] f = s.Split(',');
+                int a, d;
+                if (f.Length < 4 || !int.TryParse(f[2], out a) || !int.TryParse(f[3], out d)) continue;
+                string e2;
+                if (!SetOne(scheme, f[0], f[1], a, d, out e2)) { Last = "restore failed: " + e2; return; }
             }
-            Last = string.Format("OFF (lid restored to AC {0} DC {1})", cfg.LidAc, cfg.LidDc);
+            Activate();
+            Last = string.Format("OFF (lid restored to AC {0} DC {1}, {2} timeouts restored)", cfg.LidAc, cfg.LidDc, cfg.KaSaved.Count);
+            cfg.KaSaved.Clear();
             cfg.RestorePending = false;
             cfg.Save();
+        }
+
+        // the diagnostics lines (live-status.txt, the log file, the hint under the bar)
+        public static string Summary()
+        {
+            var sb = new StringBuilder();
+            if (OnSince != DateTime.MinValue) sb.Append("on since " + OnSince.ToString("HH:mm") + ", request " + (RequestHeld ? "held" : "NOT held"));
+            lock (Events) foreach (string e in Events.Skip(Math.Max(0, Events.Count - 6))) sb.Append("; " + e);
+            return sb.ToString();
+        }
+        public static readonly List<string> Events = new List<string>();
+        public static string LastStandby = "";     // "13:15" when Windows suspended / the app did not run although keep awake was on
+        public static void Note(string what)
+        {
+            string line = DateTime.Now.ToString("HH:mm:ss") + " " + what;
+            lock (Events) { Events.Add(line); if (Events.Count > 60) Events.RemoveAt(0); }
+            try
+            {
+                string path = Path.Combine(Settings.Dir, "keepawake-log.txt");
+                Directory.CreateDirectory(Settings.Dir);
+                if (File.Exists(path) && new FileInfo(path).Length > 100000) File.Delete(path);
+                File.AppendAllText(path, DateTime.Now.ToString("yyyy-MM-dd ") + line + Environment.NewLine, new UTF8Encoding(false));
+            }
+            catch { }
+        }
+    }
+
+    // Power broadcasts while keep awake is ON, as proof of what Windows did anyway: suspend / resume (PBT_APM*), the display going off / on and the
+    // modern-standby low-power epoch (power setting notifications), and a clock gap (this app was not running for a while: the PC slept).
+    // A request cannot stop an explicit sleep (SetSuspendState, the power button, the lid when its action is Sleep): those show here as well.
+    sealed class PowerWatch : NativeWindow
+    {
+        [DllImport("user32.dll")] static extern IntPtr RegisterSuspendResumeNotification(IntPtr h, int flags);
+        [DllImport("user32.dll")] static extern bool UnregisterSuspendResumeNotification(IntPtr h);
+        [DllImport("user32.dll")] static extern IntPtr RegisterPowerSettingNotification(IntPtr h, ref Guid g, int flags);
+        [DllImport("user32.dll")] static extern bool UnregisterPowerSettingNotification(IntPtr h);
+        static readonly Guid DisplayState = new Guid("6fe69556-704a-47a0-8f24-c28d936fda47"), LowPowerEpoch = new Guid("4faab71a-92e5-4726-b531-224559672d19");
+        static PowerWatch inst;
+        IntPtr hSr, hDisp, hEpoch;
+        System.Windows.Forms.Timer beat;
+        DateTime lastBeat = DateTime.Now;
+        bool screenOn;
+
+        public static void Start(bool screen)
+        {
+            Stop();
+            try { inst = new PowerWatch(); inst.Begin(screen); } catch (Exception e) { KeepAwake.Note("power watch not started: " + e.Message); inst = null; }
+        }
+        public static void Stop() { PowerWatch p = inst; inst = null; if (p != null) try { p.End(); } catch { } }
+
+        void Begin(bool screen)
+        {
+            screenOn = screen;
+            CreateHandle(new CreateParams());
+            hSr = RegisterSuspendResumeNotification(Handle, 0);
+            Guid g1 = DisplayState, g2 = LowPowerEpoch;
+            hDisp = RegisterPowerSettingNotification(Handle, ref g1, 0);
+            hEpoch = RegisterPowerSettingNotification(Handle, ref g2, 0);
+            beat = new System.Windows.Forms.Timer(); beat.Interval = 5000;
+            beat.Tick += delegate { Beat(); };
+            beat.Start();
+            KeepAwake.Note("keep awake ON (screen " + (screen ? "kept on" : "may turn off") + "); watching suspend / resume, display state and the clock");
+        }
+
+        void End()
+        {
+            if (beat != null) { beat.Stop(); beat.Dispose(); beat = null; }
+            try { if (hSr != IntPtr.Zero) UnregisterSuspendResumeNotification(hSr); } catch { }
+            try { if (hDisp != IntPtr.Zero) UnregisterPowerSettingNotification(hDisp); } catch { }
+            try { if (hEpoch != IntPtr.Zero) UnregisterPowerSettingNotification(hEpoch); } catch { }
+            hSr = hDisp = hEpoch = IntPtr.Zero;
+            if (Handle != IntPtr.Zero) DestroyHandle();
+            KeepAwake.Note("keep awake OFF");
+        }
+
+        // a timer that fires every 5 s does not fire while the PC sleeps: a long gap is the sleep, with its start and end
+        void Beat()
+        {
+            DateTime now = DateTime.Now;
+            double gap = (now - lastBeat).TotalSeconds;
+            if (gap > 45) { KeepAwake.LastStandby = lastBeat.ToString("HH:mm"); KeepAwake.Note("NOT RUNNING from " + lastBeat.ToString("HH:mm:ss") + " to " + now.ToString("HH:mm:ss") + " (" + (int)(gap / 60) + " min): the PC slept although keep awake was on"); }
+            lastBeat = now;
+        }
+
+        protected override void WndProc(ref Message m)
+        {
+            if (m.Msg == 0x218)   // WM_POWERBROADCAST
+            {
+                int w = (int)m.WParam;
+                try
+                {
+                    if (w == 4) { KeepAwake.LastStandby = DateTime.Now.ToString("HH:mm"); KeepAwake.Note("SUSPEND (PBT_APMSUSPEND): the system is going to sleep although keep awake is on"); }
+                    else if (w == 7) KeepAwake.Note("resume (PBT_APMRESUMESUSPEND)");
+                    else if (w == 0x12) KeepAwake.Note("resume automatic (PBT_APMRESUMEAUTOMATIC)");
+                    else if (w == 0x8013)
+                    {
+                        Guid g = (Guid)Marshal.PtrToStructure(m.LParam, typeof(Guid));
+                        int n = Marshal.ReadInt32(m.LParam, 16);
+                        int v = n >= 4 ? Marshal.ReadInt32(m.LParam, 20) : (n >= 1 ? Marshal.ReadByte(m.LParam, 20) : -1);
+                        if (g == DisplayState) KeepAwake.Note("display " + (v == 0 ? "OFF" : v == 1 ? "on" : v == 2 ? "dimmed" : "state " + v) + (v == 0 && screenOn ? " (the screen was supposed to stay on)" : ""));
+                        else if (g == LowPowerEpoch) KeepAwake.Note("modern standby low-power epoch " + (v == 1 ? "ENTERED" : v == 0 ? "left" : "value " + v));
+                    }
+                }
+                catch { }
+            }
+            base.WndProc(ref m);
         }
     }
 
@@ -2252,6 +2463,8 @@ namespace BatteryFloat
         const int ShelfMax = 6;
         const string G_AWAKE = "", G_PC = "", G_PHONE = "", G_FILE = "", G_FOLDER = "", G_CLOSE = "";
         const string AwakeHint = "Stays on with the lid closed. Lower the brightness.";
+        // what the bar says while keep awake is on: the screen stays on too (default), and if Windows put the PC to sleep anyway, when
+        string AwakeText() { return (cfg != null && !cfg.KeepAwakeScreen ? AwakeHint : "Stays on, screen too, lid closed too. Lower the brightness.") + (KeepAwake.LastStandby.Length > 0 ? " Windows slept at " + KeepAwake.LastStandby + " anyway." : ""); }
 
         readonly List<Hit> hits = new List<Hit>();
         readonly List<ShelfItem> shelf = new List<ShelfItem>();
@@ -2751,7 +2964,7 @@ namespace BatteryFloat
                 y += ShelfH * s;
             }
             string hint = HintText();
-            DrawText(g, hint, fDetail, hint == AwakeHint ? Color.FromArgb(255, 130, 120) : cDetail, a,
+            DrawText(g, hint, fDetail, hint.StartsWith("Stays on") ? Color.FromArgb(255, 130, 120) : cDetail, a,
                 new RectangleF(ox + PadX * s, y, inner, HintH * s), sfCenter);
             return y + HintH * s;
         }
@@ -2769,7 +2982,7 @@ namespace BatteryFloat
                 if (h != null && !string.IsNullOrEmpty(h.Tip)) return h.Tip;
             }
             if (notice != null && (DateTime.Now - noticeAt).TotalMinutes < 30) return notice;
-            if (awake) return AwakeHint;
+            if (awake) return AwakeText();
             if (targetsErr != null && targets.Count == 0) return "Taildrop: " + targetsErr;
             if (shelf.Count > 0) return "Click PC or Phone to send the shelf";
             return "Drop files here to send them with Taildrop";
@@ -2783,7 +2996,7 @@ namespace BatteryFloat
             DrawText(g, G_AWAKE, fGlyph, awake ? cRed : cGlyph, a, new RectangleF(x, y + 4 * s, AwakeW * s, 24 * s), sfCenter);
             DrawText(g, "Keep awake", fName, awake ? cText : cName, a, new RectangleF(x, y + 27 * s, AwakeW * s, 17 * s), sfCenter);
             DrawText(g, awake ? "ON" : "off", fDetail, awake ? cRed : cDetail, a, new RectangleF(x, y + 42 * s, AwakeW * s, 14 * s), sfCenter);
-            AddHit(r, "awake", awake ? AwakeHint + " Click to turn off." : "Keep awake: keeps running with the lid closed. Click to turn on.",
+            AddHit(r, "awake", awake ? AwakeText() + " Click to turn off." : "Keep awake: keeps running with the lid closed. Click to turn on.",
                 delegate { ToggleAwake(); });
         }
 
@@ -4537,6 +4750,7 @@ namespace BatteryFloat
                 sb.AppendLine("rescan burst: " + (burst.Enabled ? "on" : "off") + ", window " + (Visible ? "shown" : "hidden"));
                 sb.AppendLine("tab: " + (open ? "open" : "closed") + ", click-through " + ((Native.GetWindowLongW(Handle, -20) & 0x20) != 0 ? "on" : "off"));
                 sb.AppendLine("keep awake: " + (awake ? "ON" : "off") + (KeepAwake.Last.Length > 0 ? "  (last: " + KeepAwake.Last + ")" : ""));
+                if (awake || KeepAwake.Events.Count > 0) sb.AppendLine("keep awake diagnostics: " + KeepAwake.Summary() + "  (full log: " + Path.Combine(Settings.Dir, "keepawake-log.txt") + ")");
                 sb.Append("taildrop targets:");
                 foreach (Target t in targets) sb.Append("  " + t.Label + "=" + t.Name + (t.Online ? " online" : " offline"));
                 sb.AppendLine(targetsErr != null ? "  (error: " + targetsErr + ")" : "");

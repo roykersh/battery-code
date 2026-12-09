@@ -51,10 +51,23 @@ Optional, for the extra features:
   - It reads the current lid-close action for plugged in and battery (`powercfg /qh SCHEME_CURRENT SUB_BUTTONS LIDACTION`;
     the setting is hidden, so `/query` does not show it).
   - It saves both values to `settings.ini` with `restore_pending=1`.
-  - It sets both to *Do nothing* and asks Windows to keep the system running (`SetThreadExecutionState`).
+  - It also saves the plan's display-off, console-lock display-off, sleep and hibernate timeouts (`VIDEOIDLE`, `VIDEOCONLOCK`, `STANDBYIDLE`,
+    `HIBERNATEIDLE`, AC and DC) as `ka_saved=` lines, then sets them all to *never* and the lid action to *Do nothing*.
+  - It holds a Windows power request for as long as it is ON (`PowerCreateRequest`: system + execution + display required) and
+    `SetThreadExecutionState(SYSTEM + DISPLAY)`. Why both: on Modern Standby laptops `SYSTEM_REQUIRED` alone does not stop the
+    standby that starts when the screen times out (seen in the System log as Kernel-Power 506 "Reason: Idle Timeout" while it was ON).
+  - **The screen stays on** (default). `keep_awake_screen=off` in `settings.ini` lets the display turn off; the sleep timeouts and the
+    request still apply, but a Modern Standby laptop may then go to standby anyway.
   - No admin rights are needed.
+- **Diagnostics while ON:** it listens for `WM_POWERBROADCAST` suspend / resume, display on / off and the Modern Standby low-power
+  epoch, and notices a clock gap (the app was not running = the PC slept). Each line goes to `%LOCALAPPDATA%\BatteryFloat\keepawake-log.txt`
+  and the last ones to the `keep awake diagnostics:` line of `live-status.txt`; if Windows slept anyway the hint says `Windows slept at HH:MM anyway`.
+  To check after a night: Event Viewer > System > Kernel-Power 506 (entering Modern Standby), 507, 42 (sleep) and 187 (an app called
+  SetSuspendState; its properties name the program).
+- **What it cannot block:** an explicit sleep request (`SetSuspendState`, the power button, a vendor tool such as ASUS AsusOptimization.exe,
+  a scheduled sleep script). Power requests only stop *idle* sleep. Those events show up in the log above as SUSPEND.
 - **While ON:** a red glow surrounds the tab and the bar, and the hint line says
-  "Stays on with the lid closed. Lower the brightness."
+  "Stays on, screen too, lid closed too. Lower the brightness." (plus "Windows slept at HH:MM anyway." if it happened)
 - **OFF:** puts the saved values back on the power plan they came from. Exit does the same.
 - **It never survives a restart.** If the app crashed while it was ON, the next start sees `restore_pending=1` and restores.
 
@@ -350,7 +363,8 @@ cast menu shows (Chromecast, Google TV, Android TV and TVs with Cast built in).
   | `autostart`, `hidefullscreen` | the two menu options (1 = on) |
   | `cast` | `off` hides the Cast button and its menu item (default `on`) |
   | `cast_engine` | `stream` never uses Chrome's mirroring for Full screen / This app, only the ffmpeg stream (default `auto`) |
-  | `restore_pending`, `lid_scheme`, `lid_ac`, `lid_dc` | Keep awake: the saved lid-close actions to put back |
+  | `restore_pending`, `lid_scheme`, `lid_ac`, `lid_dc`, `ka_saved` | Keep awake: the saved lid-close action and display / sleep timeouts to put back |
+  | `keep_awake_screen` | `off` lets the display turn off while Keep awake is on (default: the screen stays on) |
   | `account_order` | Claude accounts in auto-switch order (default `Max,Business,Ultra`) |
   | `shelf` | one line per file on the shelf |
 - It sits on the **primary** screen.
@@ -430,7 +444,7 @@ HaloBattery (github.com/HeyOkay/HaloBattery) for those. Thunderbolt/NVMe externa
 - **Hotkey**: Ctrl+Alt+Shift+C (switch to the next Claude account), registered while the app runs.
 - **Claude login files** (only when you switch accounts): `~/.claude/.credentials.json` (the `claudeAiOauth` key only) and
   `~/.claude.json` (the `oauthAccount` key only), with a `.bak` of each next to them.
-- **Power settings**: the lid-close action (`SUB_BUTTONS LIDACTION`, AC and DC) of your power plan, only while Keep awake is
+- **Power settings**: the lid-close action (`SUB_BUTTONS LIDACTION`), the display-off, console-lock, sleep and hibernate timeouts (AC and DC) of your power plan, only while Keep awake is
   on. The saved values are put back when it goes off, on Exit, or on the next start.
 - **Bluetooth and drives**: read only. It listens to BLE adverts and reads battery and free-space values, and never pairs,
   connects or writes anything.

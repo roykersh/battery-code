@@ -55,7 +55,7 @@ namespace BatteryFloat
                     else if (sec == "mdns") MdnsTests();
                     else if (sec == "hub") HubTests();
                     else if (sec == "ffmpeg") FfmpegTests();
-                    else if (sec == "targets") TargetTests();
+                    else if (sec == "targets") { TargetTests(); KeepAwakeUnit(); }
                     else if (sec == "http") HttpTests();
                     else if (sec == "ui") UiTests();
                     else if (sec == "session") SessionTests();
@@ -671,6 +671,57 @@ namespace BatteryFloat
                 }
                 finally { try { Directory.Delete(tmp, true); } catch { } }
             }
+        }
+
+        // keep awake against a made-up power plan (no powercfg, no settings.ini of Roy's): the values that are changed, saved, put back, and the crash restore
+        static void KeepAwakeUnit()
+        {
+            var plan = new Dictionary<string, uint[]>();
+            plan["SUB_BUTTONS|LIDACTION"] = new uint[] { 1, 1 };
+            plan["SUB_VIDEO|VIDEOIDLE"] = new uint[] { 0, 900 };
+            plan["SUB_VIDEO|VIDEOCONLOCK"] = new uint[] { 60, 60 };
+            plan["SUB_SLEEP|STANDBYIDLE"] = new uint[] { 0, 1200 };
+            plan["SUB_SLEEP|HIBERNATEIDLE"] = new uint[] { 0xFFFFFFFF, 0xFFFFFFFF };
+            var original = plan.ToDictionary(kv => kv.Key, kv => (uint[])kv.Value.Clone());
+            string guid = "381b4222-f694-41f0-9685-ff5bb260df2e";
+            KeepAwake.FakePowercfg = delegate (string a)
+            {
+                string[] t = a.Split(' ');
+                if (t[0] == "/qh") { uint[] v = plan[t[2] + "|" + t[3]]; return "Power Scheme GUID: " + guid + "  (Balanced)\n  Minimum Possible Setting: 0x00000000\n  Maximum Possible Setting: 0xffffffff\n  Current AC Power Setting Index: 0x" + v[0].ToString("x8") + "\n  Current DC Power Setting Index: 0x" + v[1].ToString("x8") + "\n"; }
+                if (t[0] == "/setacvalueindex") { plan[t[2] + "|" + t[3]][0] = uint.Parse(t[4]); return ""; }
+                if (t[0] == "/setdcvalueindex") { plan[t[2] + "|" + t[3]][1] = uint.Parse(t[4]); return ""; }
+                return "";
+            };
+            string tmp = Path.Combine(Path.GetTempPath(), "bf-ka-" + Process.GetCurrentProcess().Id);
+            Directory.CreateDirectory(tmp);
+            Settings.DirOverride = tmp;
+            Func<bool> back = delegate { return plan.All(kv => kv.Value[0] == original[kv.Key][0] && kv.Value[1] == original[kv.Key][1]); };
+            try
+            {
+                Ok("keep awake: the screen stays on by default", new Settings().KeepAwakeScreen && !Settings.Parse(new[] { "keep_awake_screen=off" }).KeepAwakeScreen);
+                var cfg = new Settings();
+                bool on = KeepAwake.On(cfg);
+                Ok("keep awake ON: the lid action, the display timeouts, the console-lock timeout and the sleep / hibernate timeouts all go to never (0)", on && plan.Values.All(v => v[0] == 0 && v[1] == 0), KeepAwake.Last + " " + string.Join(",", plan.Select(kv => kv.Key + "=" + kv.Value[0] + "/" + kv.Value[1]).ToArray()));
+                Ok("keep awake ON: Windows is asked to keep system, execution and display running (PowerCreateRequest held)", KeepAwake.RequestHeld && KeepAwake.Last.Contains("request held") && KeepAwake.Last.Contains("screen stays on"), KeepAwake.Last);
+                Ok("keep awake ON: the old values are saved first, with restore_pending, in settings.ini", cfg.RestorePending && cfg.KaSaved.Count == 4 && File.ReadAllText(Path.Combine(tmp, "settings.ini")).Contains("restore_pending=1") && File.ReadAllText(Path.Combine(tmp, "settings.ini")).Contains("ka_saved=SUB_SLEEP,STANDBYIDLE,0,1200"), string.Join(" ", cfg.KaSaved.ToArray()));
+                // the app dies without switching it off: the next start reads settings.ini and puts everything back
+                KeepAwake.FakePowercfg = KeepAwake.FakePowercfg;
+                Settings crashed = Settings.Load();
+                Ok("crash restore: the next start finds restore_pending and every saved value in settings.ini", crashed.RestorePending && crashed.KaSaved.Count == 4 && crashed.LidAc == 1 && crashed.LidScheme == guid, crashed.KaSaved.Count + " " + crashed.LidScheme);
+                KeepAwake.Restore(crashed);
+                Ok("crash restore: lid, display, console lock, sleep and hibernate timeouts are exactly as before (incl. 'never' = 0xFFFFFFFF)", back() && !crashed.RestorePending && crashed.KaSaved.Count == 0 && !KeepAwake.RequestHeld, KeepAwake.Last);
+                Ok("crash restore: settings.ini no longer says restore_pending", !File.ReadAllText(Path.Combine(tmp, "settings.ini")).Contains("restore_pending=1") && !File.ReadAllText(Path.Combine(tmp, "settings.ini")).Contains("ka_saved"));
+                // screen may turn off: its timeouts stay, the sleep ones still go to never
+                var cfg2 = Settings.Parse(new[] { "keep_awake_screen=off" });
+                KeepAwake.On(cfg2);
+                Ok("keep_awake_screen=off: the display timeouts are left alone, lid and sleep / hibernate go to never, and the request does not hold the display", plan["SUB_VIDEO|VIDEOIDLE"][1] == 900 && plan["SUB_VIDEO|VIDEOCONLOCK"][0] == 60 && plan["SUB_SLEEP|STANDBYIDLE"][1] == 0 && plan["SUB_BUTTONS|LIDACTION"][0] == 0 && KeepAwake.Last.Contains("may turn off"), KeepAwake.Last);
+                KeepAwake.Restore(cfg2);
+                Ok("keep_awake_screen=off: switched off again, everything is back", back() && !cfg2.RestorePending);
+                // the diagnostics: what was written
+                string logTxt = File.Exists(Path.Combine(tmp, "keepawake-log.txt")) ? File.ReadAllText(Path.Combine(tmp, "keepawake-log.txt")) : "";
+                Ok("keep awake diagnostics: ON / OFF and what is watched are written to keepawake-log.txt", logTxt.Contains("keep awake ON") && logTxt.Contains("keep awake OFF"), logTxt);
+            }
+            finally { KeepAwake.FakePowercfg = null; Settings.DirOverride = null; try { Directory.Delete(tmp, true); } catch { } }
         }
 
         static void SoundSyncUnit()
