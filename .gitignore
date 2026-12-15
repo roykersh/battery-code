@@ -2,3 +2,5 @@
 *.bak
 bin/*.new.exe
 bin/*.selftest.exe
+bin/batteryfloat.cast*.exe
+bin/batteryfloat.prev.exe
